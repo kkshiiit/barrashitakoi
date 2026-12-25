@@ -14,11 +14,9 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 40
-    # Hasta la primera corrida buena: una falla no manda correo.
-    continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -39,6 +37,8 @@ jobs:
           Copy-Item target/release/BarraShitakoi.exe salida/BarraShitakoi.exe
       - name: Instalar, actualizar y desinstalar
         shell: pwsh
+        # Hasta la primera corrida buena: una falla no manda correo.
+        continue-on-error: true
         run: instalador/probar.ps1
       - uses: actions/upload-artifact@v4
         with:
@@ -52,7 +52,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           name: BarraShitakoi

@@ -2,13 +2,20 @@
 $ErrorActionPreference = 'Stop'
 $app = "$env:LOCALAPPDATA\Programs\BarraShitakoi\BarraShitakoi.exe"
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-function Assert($ok, $que) { if (-not $ok) { throw "FALLA: $que" }; "ok: $que" }
+$fallas = 0
+function Get-Bar { @(Get-Process BarraShitakoi -ErrorAction SilentlyContinue) }
+# Sigue despues de una falla, para ver todas juntas. "::error::" las muestra en el resumen de GitHub.
+function Assert($ok, $que) {
+    if ($ok) { return "ok: $que" }
+    $script:fallas++
+    "::error::FALLA: $que | procesos: $((Get-Bar | ForEach-Object { "$($_.Id) $($_.Path)" }) -join ', ')"
+}
 function Install-Bar {
     $p = Start-Process "$PSScriptRoot\..\salida\BarraShitakoi-Instalador.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru
-    Assert ($p.WaitForExit(60000) -and $p.ExitCode -eq 0) 'el instalador termina bien'
+    $fin = $p.WaitForExit(60000)
+    Assert ($fin -and $p.ExitCode -eq 0) "el instalador termina bien (fin $fin, codigo $($p.ExitCode))"
 }
 function Test-Task { cmd /c 'schtasks /Query /TN BarraShitakoi >nul 2>nul'; $LASTEXITCODE -eq 0 }
-function Get-Bar { @(Get-Process BarraShitakoi -ErrorAction SilentlyContinue) }
 
 Install-Bar
 Assert (Test-Path $app) 'copia el programa'
@@ -33,3 +40,4 @@ Start-Sleep 3
 Assert (-not (Test-Path $app)) 'desinstalar borra el programa'
 Assert ((Get-Bar).Count -eq 0) 'desinstalar cierra la barra'
 Assert (-not (Test-Task)) 'desinstalar borra la tarea'
+exit [int]($fallas -gt 0)
