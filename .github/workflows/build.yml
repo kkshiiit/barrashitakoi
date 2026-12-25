@@ -59,5 +59,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          { cat docs/RELEASE_NOTES.md; echo; cd salida; for f in *.exe; do echo "SHA-256 de $f: \`$(sha256sum "$f" | cut -d' ' -f1)\`"; echo; done; } > notas.md
+          cp docs/RELEASE_NOTES.md notas.md
+          for f in salida/*.exe; do printf '\nSHA-256 de %s: `%s`\n' "${f#salida/}" "$(sha256sum "$f" | cut -d' ' -f1)" >> notas.md; done
           gh release create "${{ github.ref_name }}" salida/*.exe LICENSE PRIVACY.md THIRD_PARTY_LICENSES.md --verify-tag --title "Barra Shitakoi ${{ github.ref_name }}" --notes-file notas.md
