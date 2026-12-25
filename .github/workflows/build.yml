@@ -1,0 +1,65 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    # Hasta la primera corrida buena: una falla no manda correo.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
+      - name: Pruebas
+        run: cargo test --locked
+      - name: Programa
+        run: cargo build --release --locked
+      - name: Instalador
+        shell: pwsh
+        run: |
+          $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ('${{ github.ref_type }}' -eq 'tag' -and '${{ github.ref_name }}' -ne "v$v") { throw "El tag no coincide con la version $v de Cargo.toml" }
+          Copy-Item target/release/BarraShitakoi.exe instalador/
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DVersion=$v" instalador\barra.iss
+          if ($LASTEXITCODE) { throw 'Inno Setup fallo' }
+          Copy-Item target/release/BarraShitakoi.exe salida/BarraShitakoi.exe
+      - name: Instalar, actualizar y desinstalar
+        shell: pwsh
+        run: instalador/probar.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BarraShitakoi
+          path: salida/*.exe
+
+  release:
+    needs: windows
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: BarraShitakoi
+          path: salida
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { cat docs/RELEASE_NOTES.md; echo; cd salida; for f in *.exe; do echo "SHA-256 de $f: \`$(sha256sum "$f" | cut -d' ' -f1)\`"; echo; done; } > notas.md
+          gh release create "${{ github.ref_name }}" salida/*.exe LICENSE PRIVACY.md THIRD_PARTY_LICENSES.md --verify-tag --title "Barra Shitakoi ${{ github.ref_name }}" --notes-file notas.md

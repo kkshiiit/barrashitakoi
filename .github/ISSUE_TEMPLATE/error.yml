@@ -1,0 +1,18 @@
+name: Reportar un error
+description: Algo no funciona o se ve mal
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: ¿Qué pasó?
+      description: Contá qué hiciste y qué esperabas. Si subís una captura, fijate que no muestre datos personales.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Versión de la barra
+      placeholder: "Está en Opciones, debajo del título (ej.: 1.0.0)"
+  - type: input
+    attributes:
+      label: Windows y monitores
+      placeholder: "Ej.: Windows 11 24H2, dos monitores, escala 125 %"
