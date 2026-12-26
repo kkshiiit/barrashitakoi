@@ -36,10 +36,13 @@ pub struct Opciones {
     /// La tapa gira y el nombre largo se desliza mientras suena.
     pub girar: bool,
     pub deslizar: bool,
+    /// El acento de Windows en lugar del rojo, y el fondo teñido con el.
+    pub acento: bool,
+    pub tenir: bool,
 }
 
 impl Opciones {
-    const INICIAL: Self = Self { tema: 0, centro: true, equipo: true, gpu: true, internet: true, musica: true, tamano: 0, reloj: 0, segundos: true, dia: false, girar: true, deslizar: true };
+    const INICIAL: Self = Self { tema: 0, centro: true, equipo: true, gpu: true, internet: true, musica: true, tamano: 0, reloj: 0, segundos: true, dia: false, girar: true, deslizar: true, acento: false, tenir: false };
 
     pub fn de_lineas(lineas: &[String]) -> Self {
         let mut o = Self::INICIAL;
@@ -58,6 +61,8 @@ impl Opciones {
                 "dia" => o.dia = si,
                 "girar" => o.girar = si,
                 "deslizar" => o.deslizar = si,
+                "acento" => o.acento = si,
+                "tenir" => o.tenir = si,
                 _ => {}
             }
         }
@@ -79,6 +84,8 @@ impl Opciones {
             b("dia", self.dia),
             b("girar", self.girar),
             b("deslizar", self.deslizar),
+            b("acento", self.acento),
+            b("tenir", self.tenir),
         ]
     }
 }
@@ -114,7 +121,7 @@ mod tests {
 
     #[test]
     fn opciones_van_y_vuelven() {
-        let o = Opciones { tema: 2, centro: false, gpu: false, tamano: 3, reloj: 12, dia: true, girar: false, ..Opciones::INICIAL };
+        let o = Opciones { tema: 2, centro: false, gpu: false, tamano: 3, reloj: 12, dia: true, girar: false, acento: true, tenir: true, ..Opciones::INICIAL };
         assert_eq!(Opciones::de_lineas(&o.a_lineas()), o);
         assert_eq!(Opciones::de_lineas(&["tema=99".into(), "basura".into()]).tema, 2);
         assert_eq!(Opciones::de_lineas(&["reloj=7".into(), "tamano=x".into()]), Opciones::INICIAL);

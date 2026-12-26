@@ -43,7 +43,7 @@ There is also a portable [`BarraShitakoi.exe`](https://github.com/kkshiiit/barra
 - **Music panel** with cover and buttons. Drag the line to jump to any minute.
 - **Quick settings** you can choose, volume per app and audio output switch.
 - **Start icon:** 13 animated drawings, or your own images and GIFs.
-- Light, dark or system theme.
+- Light, dark or system theme, with the Shitakoi colors or your Windows accent color.
 
 ## Games and privacy
 

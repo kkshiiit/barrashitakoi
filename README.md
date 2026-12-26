@@ -65,8 +65,9 @@ Para actualizar, abrí el instalador nuevo. Cierra la barra, la reemplaza y cons
 - **Nombre de la canción**: abre el panel de música. Arrastrá la línea para ir al minuto que quieras.
 - **CPU, RAM o GPU**: abren el Administrador de tareas en Rendimiento.
 - **Íconos ocultos** (la flecha): ahí elegís cuáles quedan siempre en la barra.
+- **Editar**, en el menú Inicio: quitá, agregá y ordená las ancladas. En Todas las apps y en la búsqueda, la chinche ancla con un clic.
 - **Opciones**: abajo en el menú Inicio.
-- **Volver a la barra de Windows**: también en el menú Inicio. Cierra esta y muestra la original.
+- **Volver a Windows**: también en el menú Inicio. Cierra esta barra y muestra la original.
 
 ## Qué hace
 
@@ -76,8 +77,8 @@ Para actualizar, abrí el instalador nuevo. Cierra la barra, la reemplaza y cons
     <td width="50%" align="center"><img src="docs/media/opciones-oscuro.png" alt="Opciones de la barra" width="300"></td>
   </tr>
   <tr>
-    <td><b>Ajustes rápidos.</b> Elegís hasta 9 accesos de 14. Abajo están el volumen de cada app y la salida de audio.</td>
-    <td><b>Opciones.</b> Tema claro, oscuro o el de Windows, tres tamaños de barra y formato del reloj. Prendés solo lo que querés ver: CPU, RAM, GPU, internet o música.</td>
+    <td><b>Ajustes rápidos.</b> Elegís hasta 9 accesos de 14, y lo prendido se ve de un vistazo. Abajo están el volumen de cada app y la salida de audio.</td>
+    <td><b>Opciones.</b> Tema claro, oscuro o el de Windows, con los colores Shitakoi o el acento de tu Windows. Tres tamaños de barra y formato del reloj. Prendés solo lo que querés ver: CPU, RAM, GPU, internet o música.</td>
   </tr>
   <tr>
     <td align="center"><img src="docs/media/musica-oscuro.png" alt="Panel de música" width="300"></td>
@@ -126,7 +127,7 @@ Tu configuración y tus imágenes no se borran. Si no las querés, borrá la car
 ## Para desarrollar
 
 ```
-src/          Programa en Rust: main (lógica), sistema (llamadas a Windows), bandeja, galería, imagen y config
+src/          Programa en Rust: main (lógica), sistema (llamadas a Windows), bandeja, galería, imagen, colores y config
 ui/           Interfaz en Slint
 dibujos/      Dibujos animados, sello y el script que los genera
 instalador/   Instalador de Inno Setup y su prueba

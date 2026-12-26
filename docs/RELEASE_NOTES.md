@@ -1,18 +1,10 @@
-**Más cómoda y más tuya.** Barra Shitakoi es una barra de tareas, un menú Inicio y un Alt + Tab nuevos para Windows 11, hechos en Rust.
+**Más clara y con tus colores.** Barra Shitakoi es una barra de tareas, un menú Inicio y un Alt + Tab nuevos para Windows 11, hechos en Rust.
 
-**Novedades de la 1.1.0**
-- **Tamaño de la barra** a elección: chica, mediana o grande.
-- **Vista previa** de las ventanas al instante, sin cortes. Clic para ir a una, X para cerrarla.
-- **Música:** la tapa es un disco que gira y sirve para pausar, hay botón de canción anterior y la rueda cambia el volumen de esa app. En el panel, arrastrá la línea para ir al minuto que quieras. Podés dejar quietos el disco y el nombre.
-- **Finalizar tarea** en el clic derecho de las apps, también si quedaron abiertas entre los íconos ocultos. Cierra de golpe: lo que no guardaste se pierde.
-- **Medidores** con barrita. Al tocarlos se abre el Administrador de tareas en Rendimiento.
-- **Bandeja:** elegís qué íconos quedan siempre a la vista.
-- **Reloj** de 12 o 24 horas, con o sin segundos y día.
-- **Menú Inicio** con íconos más grandes y sin "Más usadas". La barra ya no cuenta cuántas veces abrís cada app.
-- **Buscar una versión nueva**, en Opciones, abre esta página en tu navegador.
-
-**Arreglos**
-- El clic derecho en una app anclada de Inicio podía dejar el ícono repetido fuera de su lugar.
+**Novedades de la 1.2.0**
+- **Colores de tu Windows**, si querés: usá su color de acento, teñí el fondo con ese tono, o las dos cosas. Vienen apagados y la barra aclara u oscurece el color para que siempre se vea. Los avisos siguen en rojo.
+- **Opciones** ordenadas en cinco secciones: Aspecto, Barra, Música, Reloj y General.
+- **Menú Inicio:** el botón **Editar** deja quitar, agregar y ordenar las ancladas. En Todas las apps y en la búsqueda, una chinche ancla con un clic.
+- **Ajustes rápidos:** lo prendido se pinta entero, cada app muestra su nombre completo y una línea de volumen más larga, y al editar se separa lo que está en uso de lo que podés agregar.
 
 **Cómo se instala o se actualiza**
 1. Descargá `BarraShitakoi-Instalador.exe` y abrilo. No pide permisos de administrador. Si ya la tenías, conserva tu configuración.

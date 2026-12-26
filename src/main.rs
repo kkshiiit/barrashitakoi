@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod bandeja;
+mod colores;
 mod config;
 mod dibujos;
 mod galeria;
@@ -397,7 +398,10 @@ fn aplicar_menu(u: &mut Ui, texto: &str) {
     let filas: Vec<_> = u
         .visibles
         .iter()
-        .map(|&i| AppMenu { icono: pintar(&u.programas[i].icono), nombre: u.programas[i].nombre.as_str().into(), abierta: app_abierta(&u.apps, &u.programas[i]).is_some() })
+        .map(|&i| {
+            let p = &u.programas[i];
+            AppMenu { icono: pintar(&p.icono), nombre: p.nombre.as_str().into(), abierta: app_abierta(&u.apps, p).is_some(), anclada: u.ancladas.contains(&p.id) }
+        })
         .collect();
     u.menu.set_apps(modelo(filas));
 }
@@ -510,6 +514,7 @@ fn alternar(cual: Emergente, m: Monitor) {
         Emergente::Menu => {
             con_ui(|u| {
                 u.menu.set_todas(false);
+                u.menu.set_editando(false);
                 // Antes de medir: la busqueda anterior cambiaria el alto.
                 u.menu.set_busqueda("".into());
                 aplicar_menu(u, "");
@@ -612,7 +617,7 @@ fn llenar(s: &Selector, apps: &[App], ventanas: &[(isize, String)]) {
     let filas = ventanas.iter().map(|(id, titulo)| AppMenu {
         icono: apps.iter().find(|a| a.ventanas.contains(id)).map(|a| pintar(&a.icono)).unwrap_or_default(),
         nombre: titulo.as_str().into(),
-        abierta: false,
+        ..Default::default()
     });
     s.set_ventanas(modelo(filas.collect()));
 }
@@ -1120,7 +1125,7 @@ fn leer_bandeja() {
     let v = bandeja::iconos();
     con_ui(|u| {
         let fijo = |r: &bandeja::Registro| u.fijos.contains(&r.app);
-        let fila = |r: &bandeja::Registro| AppMenu { icono: pintar(&r.icono), nombre: r.nombre.lines().next().unwrap_or_default().into(), abierta: fijo(r) };
+        let fila = |r: &bandeja::Registro| AppMenu { icono: pintar(&r.icono), nombre: r.nombre.lines().next().unwrap_or_default().into(), abierta: fijo(r), anclada: false };
         let a_la_vista: Vec<_> = v.iter().filter(|r| fijo(r)).cloned().collect();
         // Al elegir se ven todos; si no, solo los que no estan ya en la barra.
         let resto: Vec<_> = v.iter().filter(|r| u.bandeja.get_eligiendo() || !fijo(r)).cloned().collect();
@@ -1525,16 +1530,31 @@ fn mostrar_mes(a: i32, m: i32) {
 
 // ---------- opciones ----------
 
+fn poner_tema(t: Tema, oscuro: bool, p: colores::Paleta) {
+    let c = |[r, g, b]: colores::Rgb| slint::Color::from_rgb_u8(r, g, b);
+    t.set_oscuro(oscuro);
+    t.set_fondo(c(p.fondo));
+    t.set_tarjeta(c(p.tarjeta));
+    t.set_texto(c(p.texto));
+    t.set_suave(c(p.suave));
+    t.set_rojo(c(p.rojo));
+    t.set_sobre_rojo(c(p.sobre_rojo));
+}
+
 fn aplicar_opciones() {
     let o = *OPCIONES.lock().unwrap();
     let inicio = sistema::inicia_con_windows();
     let oscuro = if o.tema == 0 { sistema::tema_oscuro() } else { o.tema == 1 };
     let am_pm = || sistema::hora_y_fecha(0, true, false).0.contains(char::is_alphabetic);
     let reloj = if o.reloj > 0 { o.reloj } else if am_pm() { 12 } else { 24 };
+    // Se relee junto con el tema, cada 2 segundos: con acento automatico cambia al cambiar el fondo.
+    let windows = sistema::acento();
+    let paleta = colores::paleta(oscuro, windows, o.acento, o.tenir);
+    let [r, g, b] = colores::paleta(oscuro, windows, true, o.tenir).rojo;
     con_ui(|u| {
         macro_rules! tema {
             ($($v:expr),*) => {$(
-                $v.global::<Tema>().set_oscuro(oscuro);
+                poner_tema($v.global::<Tema>(), oscuro, paleta);
             )*};
         }
         tema!(u.menu, u.ajustes, u.contexto, u.calendario, u.opciones, u.bandeja, u.musica, u.indicador, u.selector, u.vista);
@@ -1559,6 +1579,10 @@ fn aplicar_opciones() {
         u.opciones.set_girar(o.girar);
         u.opciones.set_deslizar(o.deslizar);
         u.opciones.set_inicio(inicio);
+        u.opciones.set_acento(o.acento);
+        u.opciones.set_tenir(o.tenir);
+        u.opciones.set_hay_acento(windows.is_some());
+        u.opciones.set_muestra(slint::Color::from_rgb_u8(r, g, b));
         // Sin elegir nada todavia, se marca el tamaño que esta puesto.
         let talla = |alto| match alto {
             ..36 => 1,
@@ -1588,10 +1612,6 @@ fn cambiar_opcion(cual: &str, v: i32) {
         revisar();
     }
     aplicar_opciones();
-    if cual == "musica" {
-        // Aparecen o se van sus dos opciones.
-        ajustar_alto();
-    }
 }
 
 // ---------- menu ----------
@@ -1621,7 +1641,16 @@ fn alternar_anclada(i: i32) {
             None => u.ancladas.push(id),
         }
         let t = u.menu.get_busqueda();
-        aplicar_menu(u, &t);
+        if t.trim().is_empty() && !u.menu.get_todas() {
+            aplicar_menu(u, &t);
+        } else {
+            // Solo cambia la chinche: la lista, el desplazamiento y lo elegido quedan donde estaban.
+            let filas = u.menu.get_apps();
+            if let Some(mut fila) = filas.row_data(i as usize) {
+                fila.anclada = !fila.anclada;
+                filas.set_row_data(i as usize, fila);
+            }
+        }
         Some(u.ancladas.clone())
     });
     if let Some(Some(l)) = lista {
@@ -2118,7 +2147,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     menu.on_salir(|| _ = slint::quit_event_loop());
     menu.on_abrir(abrir_programa);
     menu.on_mover_anclada(mover_anclada);
-    menu.on_esta_anclada(|i| direccion(i).is_some_and(|id| con_ui(|u| u.ancladas.contains(&id)) == Some(true)));
     menu.on_puede_admin(|i| direccion(i).is_some_and(|id| sistema::puede_admin(&id)));
     menu.on_abrir_admin(|i| {
         let Some(id) = direccion(i) else { return };
@@ -2212,6 +2240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let opciones = Opciones::new()?;
     opciones.on_cerrar(cerrar_emergente);
+    opciones.on_salir(|| _ = slint::quit_event_loop());
     opciones.on_cambiar(|c, v| cambiar_opcion(&c, v));
     opciones.set_version(env!("CARGO_PKG_VERSION").into());
     opciones.on_descargas(|| abrir_y_cerrar(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest")));
@@ -2462,6 +2491,106 @@ mod tests {
         assert_eq!(al_hacer_clic(&[5, 6], 6), Accion::Activar(5));
     }
 
+    /// Clics y teclas de verdad sobre las ventanas, sin abrirlas ni tocar el equipo.
+    #[test]
+    fn la_interfaz_responde() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        struct P;
+        impl slint::platform::Platform for P {
+            fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        slint::platform::set_platform(Box::new(P)).unwrap();
+        let abrir = |w: &slint::Window, ancho: u32, alto: f32| {
+            w.set_size(slint::PhysicalSize::new(ancho, alto as u32));
+            w.show().unwrap();
+        };
+        let mouse = |w: &slint::Window, x: f32, y: f32| {
+            w.dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(x, y) });
+            slint::platform::update_timers_and_animations();
+        };
+        let clic = |w: &slint::Window, x: f32, y: f32| {
+            mouse(w, x, y);
+            let (position, button) = (slint::LogicalPosition::new(x, y), PointerEventButton::Left);
+            w.dispatch_event(WindowEvent::PointerPressed { position, button });
+            w.dispatch_event(WindowEvent::PointerReleased { position, button });
+            slint::platform::update_timers_and_animations();
+        };
+        let tecla = |w: &slint::Window, k: Key| {
+            w.dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            w.dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+        };
+        let hechos = Rc::new(RefCell::new(Vec::<String>::new()));
+        let anotar = |que: &'static str| {
+            let h = hechos.clone();
+            move |i: i32| h.borrow_mut().push(format!("{que} {i}"))
+        };
+        let pasaron = || hechos.take();
+
+        // Inicio: en Todas la chinche ancla sin abrir.
+        let m = Menu::new().unwrap();
+        let fila = |anclada| AppMenu { nombre: "App".into(), anclada, ..Default::default() };
+        m.set_apps(modelo(vec![fila(true), fila(false), fila(false)]));
+        m.on_abrir(anotar("abrir"));
+        m.on_anclar(anotar("anclar"));
+        m.set_todas(true);
+        abrir(m.window(), 480, m.get_alto());
+        mouse(m.window(), 185.0, 180.0);
+        clic(m.window(), 222.0, 134.0);
+        assert_eq!(pasaron(), ["anclar 1"]);
+        clic(m.window(), 185.0, 180.0);
+        assert_eq!(pasaron(), ["abrir 1"]);
+        // Ancladas: sin chinche. Editando, el clic no abre y "−" quita.
+        m.set_todas(false);
+        let alto = m.get_alto();
+        clic(m.window(), 222.0, 134.0);
+        assert_eq!(pasaron(), ["abrir 1"]);
+        clic(m.window(), 288.0, 87.0);
+        assert!(m.get_editando() && m.get_alto() == alto);
+        clic(m.window(), 185.0, 180.0);
+        assert!(pasaron().is_empty());
+        clic(m.window(), 222.0, 134.0);
+        assert_eq!(pasaron(), ["anclar 1"]);
+        // La casilla "Agregar" lleva a todas las apps.
+        clic(m.window(), 405.0, 170.0);
+        assert!(m.get_todas() && !m.get_editando());
+
+        // Ajustes: el mosaico usa, y editando quita.
+        let a = Ajustes::new().unwrap();
+        a.set_puestos(modelo(vec![Acceso { activo: true, ..Default::default() }]));
+        a.on_usar(anotar("usar"));
+        a.on_quitar(anotar("quitar"));
+        abrir(a.window(), 360, a.get_alto());
+        clic(a.window(), 70.0, 100.0);
+        a.set_editando(true);
+        clic(a.window(), 70.0, 120.0);
+        assert_eq!(pasaron(), ["usar 0", "quitar 0"]);
+
+        // Opciones: pestañas con el mouse y el teclado, y lo que depende de la musica no responde.
+        let o = Opciones::new().unwrap();
+        let h = hechos.clone();
+        o.on_cambiar(move |c, v| h.borrow_mut().push(format!("{c}={v}")));
+        abrir(o.window(), 360, o.get_alto());
+        o.invoke_preparar();
+        let alto = o.get_alto();
+        clic(o.window(), 20.0 + 64.0 * 2.0 + 32.0, 117.0);
+        assert!(o.get_seccion() == 2 && o.get_alto() == alto);
+        clic(o.window(), 100.0, 208.0);
+        assert!(pasaron().is_empty());
+        o.set_musica(true);
+        clic(o.window(), 100.0, 208.0);
+        assert_eq!(pasaron(), ["girar=1"]);
+        tecla(o.window(), Key::RightArrow);
+        assert_eq!(o.get_seccion(), 3);
+        tecla(o.window(), Key::LeftArrow);
+        o.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        tecla(o.window(), Key::Tab);
+        o.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        assert_eq!(o.get_seccion(), 3);
+    }
+
     /// Revision visual sin abrir ventanas: `cargo test capturas -- --ignored`, guarda PPM en CAPTURAS.
     /// Con DEMO=1 salen al doble de tamaño y solo con apps de Windows: son las del README, sin datos de nadie.
     #[test]
@@ -2522,10 +2651,11 @@ mod tests {
         println!("red {:?} bateria {} musica {:?} volumen {:?}", sistema::red().0, sistema::bateria(), sistema::musica(), sistema::volumen());
         let inicial = ancladas_iniciales(&programas, &sistema::ancladas());
         let (hora, fecha) = if demo { ("18:30".into(), "25/12/2026".into()) } else { sistema::hora_y_fecha(0, true, false) };
-        for oscuro in [true, false] {
-            let n = if oscuro { "oscuro" } else { "claro" };
+        // Los dos de siempre, y con el acento negro y con uno azul que tiñe.
+        for (n, oscuro, windows, tenir) in [("oscuro", true, None, false), ("claro", false, None, false), ("negro", true, Some([0; 3]), false), ("azul", false, Some([0, 120, 215]), true)] {
+            let paleta = colores::paleta(oscuro, windows, true, tenir);
             let b = Barra::new().unwrap();
-            b.global::<Tema>().set_oscuro(oscuro);
+            poner_tema(b.global::<Tema>(), oscuro, paleta);
             let filas: Vec<_> = apps
                 .iter()
                 .enumerate()
@@ -2548,7 +2678,7 @@ mod tests {
             let tapa = Icono::clone_from_slice(tapa.as_raw(), 96, 96);
             b.set_avance(0.4);
             if !demo {
-                b.set_fijos(modelo(apps.iter().take(2).map(|x| AppMenu { icono: pintar(&x.icono), nombre: "App".into(), abierta: true }).collect()));
+                b.set_fijos(modelo(apps.iter().take(2).map(|x| AppMenu { icono: pintar(&x.icono), nombre: "App".into(), abierta: true, anclada: false }).collect()));
             }
             for (alto, lado) in [(48, 30), (40, 26), (32, 22)] {
                 ALTO.store(alto, Relaxed);
@@ -2556,7 +2686,7 @@ mod tests {
                 b.set_sonando(alto != 40);
                 foto(b.window(), &if alto == 32 { format!("barra-{n}") } else { format!("barra-{alto}-{n}") }, 1366, alto as u32);
             }
-            if oscuro && !demo {
+            if n == "oscuro" && !demo {
                 let correr = |ms: u64| {
                     let t = Instant::now();
                     while t.elapsed() < Duration::from_millis(ms) {
@@ -2647,12 +2777,12 @@ mod tests {
                 ("vacio", Vec::new()),
             ] {
                 let m = Menu::new().unwrap();
-                m.global::<Tema>().set_oscuro(oscuro);
+                poner_tema(m.global::<Tema>(), oscuro, paleta);
                 m.set_todas(vista == "todas");
                 if vista == "vacio" {
                     m.set_busqueda("zzz".into());
                 }
-                let filas: Vec<_> = lista.iter().map(|p| AppMenu { icono: pintar(&p.icono), nombre: p.nombre.as_str().into(), abierta: p.nombre == "Zen" || demo && p.id.contains("Explorer") }).collect();
+                let filas: Vec<_> = lista.iter().enumerate().map(|(i, p)| AppMenu { icono: pintar(&p.icono), nombre: p.nombre.as_str().into(), abierta: p.nombre == "Zen" || demo && p.id.contains("Explorer"), anclada: vista == "ancladas" || i == 2 }).collect();
                 m.set_apps(modelo(filas));
                 foto(m.window(), &format!("menu-{vista}-{n}"), 480, m.get_alto() as u32);
                 if vista == "ancladas" {
@@ -2668,17 +2798,24 @@ mod tests {
                     m.set_admin(true);
                     m.set_menu_de(2);
                     foto(m.window(), &format!("menu-clic-{n}"), 480, m.get_alto() as u32);
+                    m.set_menu_de(-1);
+                    // El boton Editar, como lo toca el usuario: la ventana no cambia de alto.
+                    let (antes, position, button) = (m.get_alto(), slint::LogicalPosition::new(288.0, 87.0), slint::platform::PointerEventButton::Left);
+                    m.window().dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+                    m.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+                    assert!(m.get_editando() && m.get_alto() == antes);
+                    foto(m.window(), &format!("menu-editar-{n}"), 480, m.get_alto() as u32);
                 }
             }
             let s = Selector::new().unwrap();
-            s.global::<Tema>().set_oscuro(oscuro);
+            poner_tema(s.global::<Tema>(), oscuro, paleta);
             s.set_elegida(1);
             s.set_con_cerrar(true);
-            let filas: Vec<_> = programas.iter().take(7).map(|p| AppMenu { icono: pintar(&p.icono), nombre: p.nombre.as_str().into(), abierta: p.nombre == "Zen" || demo && p.id.contains("Explorer") }).collect();
+            let filas: Vec<_> = programas.iter().take(7).map(|p| AppMenu { icono: pintar(&p.icono), nombre: p.nombre.as_str().into(), ..Default::default() }).collect();
             s.set_ventanas(modelo(filas));
             foto(s.window(), &format!("selector-{n}"), 1024, 336);
             let a = Ajustes::new().unwrap();
-            a.global::<Tema>().set_oscuro(oscuro);
+            poner_tema(a.global::<Tema>(), oscuro, paleta);
             a.set_volumen(62);
             let fila = |a: Boton, activo| Acceso { id: a.0.into(), glifo: a.1.into(), nombre: a.2.into(), activo };
             a.set_puestos(modelo(ACCESOS.iter().take(9).map(|x| fila(*x, matches!(x.0, "oscuro" | "microfono"))).collect()));
@@ -2688,37 +2825,46 @@ mod tests {
             let filas = apps.iter().take(3).map(|x| Sonido { icono: pintar(&x.icono), nombre: x.titulo.as_str().into(), volumen: 40 }).collect();
             a.set_sonidos(modelo(filas));
             foto(a.window(), &format!("ajustes-{n}"), 360, a.get_alto() as u32);
+            let muchas = apps.iter().cycle().take(6).map(|x| Sonido { icono: pintar(&x.icono), nombre: x.titulo.as_str().into(), volumen: 40 }).collect();
+            let pocas = a.get_sonidos();
+            a.set_sonidos(modelo(muchas));
+            assert!(a.get_alto() <= 648.0);
+            foto(a.window(), &format!("ajustes-muchas-{n}"), 360, a.get_alto() as u32);
+            a.set_sonidos(pocas);
             a.set_silencio(true);
             a.set_eligiendo_salida(true);
             foto(a.window(), &format!("salidas-{n}"), 360, a.get_alto() as u32);
             a.set_puestos(modelo(ACCESOS.iter().take(8).map(|x| fila(*x, false)).collect()));
             a.set_editando(true);
+            assert!(a.get_alto() <= 648.0);
             foto(a.window(), &format!("editar-{n}"), 360, a.get_alto() as u32);
             let t = Bandeja::new().unwrap();
-            t.global::<Tema>().set_oscuro(oscuro);
-            t.set_iconos(modelo(apps.iter().chain(&apps).take(7).map(|x| AppMenu { icono: pintar(&x.icono), nombre: x.titulo.as_str().into(), abierta: false }).collect()));
+            poner_tema(t.global::<Tema>(), oscuro, paleta);
+            t.set_iconos(modelo(apps.iter().chain(&apps).take(7).map(|x| AppMenu { icono: pintar(&x.icono), nombre: x.titulo.as_str().into(), ..Default::default() }).collect()));
             foto(t.window(), &format!("bandeja-{n}"), 244, t.get_alto() as u32);
             t.set_eligiendo(true);
-            t.set_iconos(modelo(apps.iter().take(7).enumerate().map(|(i, x)| AppMenu { icono: pintar(&x.icono), nombre: x.titulo.as_str().into(), abierta: i < 2 }).collect()));
+            t.set_iconos(modelo(apps.iter().take(7).enumerate().map(|(i, x)| AppMenu { icono: pintar(&x.icono), nombre: x.titulo.as_str().into(), abierta: i < 2, anclada: false }).collect()));
             foto(t.window(), &format!("bandeja-elegir-{n}"), 244, t.get_alto() as u32);
             let c = Contexto::new().unwrap();
-            c.global::<Tema>().set_oscuro(oscuro);
+            poner_tema(c.global::<Tema>(), oscuro, paleta);
             c.set_acciones(modelo(["Abrir otra ventana", "Quitar de la barra", "Finalizar tarea", "Cerrar todas las ventanas"].map(Into::into).to_vec()));
             foto(c.window(), &format!("contexto-{n}"), 220, c.get_alto() as u32);
             let c = Calendario::new().unwrap();
-            c.global::<Tema>().set_oscuro(oscuro);
+            poner_tema(c.global::<Tema>(), oscuro, paleta);
             c.set_mes("diciembre de 2026".into());
             c.set_dias(modelo(cuadricula(2026, 12).into_iter().map(|(numero, del_mes)| Dia { numero, del_mes, hoy: del_mes && numero == 25 }).collect()));
             foto(c.window(), &format!("calendario-{n}"), 320, c.get_alto() as u32);
             let o = Opciones::new().unwrap();
-            o.global::<Tema>().set_oscuro(oscuro);
+            poner_tema(o.global::<Tema>(), oscuro, paleta);
+            (o.set_acento(windows.is_some()), o.set_tenir(tenir), o.set_hay_acento(true));
+            let [r, g, bl] = colores::paleta(oscuro, windows.or(Some([0; 3])), true, tenir).rojo;
+            o.set_muestra(slint::Color::from_rgb_u8(r, g, bl));
             (o.set_musica(true), o.set_girar(true), o.set_centro(true), o.set_gpu(true), o.set_tamano(2), o.set_reloj(24), o.set_segundos(true));
             o.set_version(env!("CARGO_PKG_VERSION").into());
             o.set_imagen_inicio(pintar(&apps[0].icono));
             if !demo {
                 o.set_aviso("La imagen pesa más de 20 MB".into());
             }
-            foto(o.window(), &format!("opciones-{n}"), 360, o.get_alto() as u32);
             let mut png = std::io::Cursor::new(Vec::new());
             image::RgbaImage::from_fn(600, 400, |x, y| image::Rgba([(x / 3) as u8, (y / 2) as u8, 120, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
             let r = Recorte { forma: 2, x: 300, y: 500, zoom: 40 };
@@ -2726,7 +2872,14 @@ mod tests {
             let (sello, k) = imagen::tira(dibujos::TODOS[0].2, 64);
             o.set_sello(dibujo("", sello, k));
             o.set_tic(6);
-            foto(o.window(), &format!("dibujos-{n}"), 360, o.get_alto() as u32);
+            for (i, nombre) in ["aspecto", "barra", "musica", "reloj", "general"].into_iter().enumerate() {
+                o.set_seccion(i as i32);
+                foto(o.window(), &format!("opciones-{nombre}-{n}"), 360, o.get_alto() as u32);
+            }
+            o.set_musica(false);
+            o.set_seccion(2);
+            foto(o.window(), &format!("opciones-sin-musica-{n}"), 360, o.get_alto() as u32);
+            o.set_seccion(0);
             o.set_iconos(true);
             foto(o.window(), &format!("iconos-{n}"), 360, o.get_alto() as u32);
             assert_eq!(o.get_fabrica() as usize, dibujos::TODOS.len());
@@ -2741,7 +2894,7 @@ mod tests {
             (o.set_forma(r.forma), o.set_centro_x(r.x), o.set_centro_y(r.y), o.set_zoom(r.zoom), o.set_aviso("".into()));
             foto(o.window(), &format!("recorte-{n}"), 360, o.get_alto() as u32);
             let x = Musica::new().unwrap();
-            x.global::<Tema>().set_oscuro(oscuro);
+            poner_tema(x.global::<Tema>(), oscuro, paleta);
             foto(x.window(), &format!("musica-vacia-{n}"), 340, x.get_alto() as u32);
             (x.set_titulo("Una canción con un nombre bastante largo que no entra".into()), x.set_artista("Artista, Otro Artista".into()));
             (x.set_sonando(true), x.set_avance(0.4), x.set_segundos(187.0), x.set_dura("3:07".into()));
@@ -2781,7 +2934,7 @@ mod tests {
             arrastrar();
             assert!(pedidos.borrow().is_empty());
             let i = Indicador::new().unwrap();
-            i.global::<Tema>().set_oscuro(oscuro);
+            poner_tema(i.global::<Tema>(), oscuro, paleta);
             i.set_volumen(62);
             foto(i.window(), &format!("indicador-{n}"), 240, 52);
             i.set_musica(35);

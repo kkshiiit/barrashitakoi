@@ -956,6 +956,14 @@ pub fn tema_oscuro() -> bool {
     r.is_err() || v == 0
 }
 
+/// El color de acento de Windows, si lo informa.
+pub fn acento() -> Option<crate::colores::Rgb> {
+    let (mut v, mut n) = (0u32, 4u32);
+    let clave = w!(r"Software\Microsoft\Windows\DWM");
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, clave, w!("AccentColor"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n)) };
+    r.is_ok().then(|| crate::colores::de_windows(v))
+}
+
 /// Avisa a cada ventana y espera su respuesta: usar en un hilo propio.
 pub fn fijar_tema_oscuro(si: bool) {
     let v = !si as u32;
