@@ -23,7 +23,7 @@ Lightweight, written in Rust. The Windows taskbar comes back by itself when you 
 
 The app itself is in Spanish only.
 
-<p align="center"><img src="docs/media/menu-oscuro.png" alt="Start menu with search, pinned and most used apps" width="68%"></p>
+<p align="center"><img src="docs/media/menu-oscuro.png" alt="Start menu with search and pinned apps" width="46%"></p>
 
 ## Install
 
@@ -37,9 +37,10 @@ There is also a portable [`BarraShitakoi.exe`](https://github.com/kkshiiit/barra
 
 ## What it does
 
-- **Taskbar** on every monitor: pinned and open apps, tray, network, volume and clock, plus optional CPU, RAM, GPU, network speed and current song.
-- **Start menu** with search, pinned and most used apps. It opens with the Windows key.
+- **Taskbar** on every monitor: pinned and open apps, tray, network, volume and clock, plus optional CPU, RAM, GPU, network speed and current song. Three sizes, instant window previews, and End task on right click.
+- **Start menu** with search and pinned apps. It opens with the Windows key.
 - **Alt + Tab** with thumbnails.
+- **Music panel** with cover and buttons. Drag the line to jump to any minute.
 - **Quick settings** you can choose, volume per app and audio output switch.
 - **Start icon:** 13 animated drawings, or your own images and GIFs.
 - Light, dark or system theme.

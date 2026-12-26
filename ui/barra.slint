@@ -49,7 +49,8 @@ component Boton inherits Rectangle {
         property <length> dy: self.mouse-y - self.pressed-y;
         property <bool> llevando: root.movible && max(abs(dx), abs(dy)) >= 22px;
         clicked => { if !self.llevando { root.clic(); } }
-        moved => { if self.llevando { root.arrastre(self.dx, self.dy); } }
+        // Tambien avisa con el boton derecho apretado, y ahi pressed-x es de un clic anterior.
+        moved => { if self.pressed && self.llevando { root.arrastre(self.dx, self.dy); } }
         double-clicked => { root.doble-clic(); }
         pointer-event(e) => {
             if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
@@ -90,6 +91,28 @@ component Chico inherits Text {
     font-size: 11px;
     color: Tema.texto;
     vertical-alignment: center;
+}
+
+// Avance o uso, de 0 a 1.
+component Linea inherits Rectangle {
+    in property <float> valor;
+    in property <color> tinta: Tema.rojo;
+    height: 2px; border-radius: 1px; background: Tema.borde; clip: true;
+    Rectangle { x: 0; width: parent.width * max(0, min(1, root.valor)); background: root.tinta; border-radius: 1px; }
+}
+
+component Medidor inherits Rectangle {
+    in property <string> nombre;
+    // Negativo mientras no hay lectura.
+    in property <int> valor;
+    in property <length> letra;
+    property <bool> alto: valor >= 90;
+    width: ancho.preferred-width;
+    // El ancho no cambia con el numero: lo de al lado no salta.
+    ancho := Chico { visible: false; text: root.nombre + " 100%"; font-size: root.letra; }
+    Chico { x: 0; y: (parent.height - self.height) / 2 - 2px; text: root.nombre; color: Tema.suave; font-size: root.letra; }
+    Chico { x: parent.width - self.width; y: (parent.height - self.height) / 2 - 2px; text: root.valor < 0 ? "…" : root.valor + "%"; color: root.alto ? Tema.texto : Tema.suave; font-size: root.letra; }
+    Linea { x: 0; width: parent.width; y: parent.height / 2 + root.letra / 2 + 3px; valor: root.valor / 100; tinta: root.alto ? Tema.rojo : Tema.suave; }
 }
 
 component Renglon inherits Boton {
@@ -185,21 +208,39 @@ export component Barra inherits Window {
     sube-sello := Timer { interval: 110ms; running: false; triggered => { self.running = false; root.golpe = 0px; } }
     in property <bool> musica-abierta;
     // Lo que queda libre entre los controles y las apps centradas.
-    property <length> para-cancion: max(110px, min(240px, (centro ? (self.width - apps.length * paso) / 2 : 0px)
-        - 56px - (ver-equipo || ver-gpu ? (ver-equipo ? 114px : 0px) + (ver-gpu ? 55px : 0px) + 28px : 0px) - (ver-internet ? 82px : 0px) - 64px - 12px));
+    property <length> para-cancion: max(90px, min(240px, (centro ? (self.width - apps.length * paso) / 2 : 0px)
+        - ancho-inicio - 8px - (ver-equipo || ver-gpu ? ((ver-equipo ? 2 : 0) + (ver-gpu ? 1 : 0)) * (letra * 5 + 10px) + 18px : 0px) - (ver-internet ? ancho-internet + 12px : 0px) - icono - 70px - 12px));
     callback bandeja();
     callback calendario();
     in property <bool> bandeja-abierta;
     // La imagen propia de Inicio, ya achicada. Sin ella se ve el sello.
     in property <image> imagen-inicio;
-    in property <length> icono: 18px;
-    property <length> paso: 40px;
+    // Chica, mediana o grande: todo sale del alto. Los mismos cortes que icono_barra en main.rs.
+    property <int> talla: self.height < 36px ? 0 : self.height < 44px ? 1 : 2;
+    property <length> icono: talla == 0 ? 18px : talla == 1 ? 22px : 26px;
+    property <length> letra: talla == 0 ? 11px : 12px;
+    property <length> paso: 40px + talla * 4px;
+    property <length> ancho-inicio: 48px + talla * 8px;
+    property <length> ancho-internet: letra * 5.6;
+    property <length> linea-y: self.height / 2 + letra / 2 + 3px;
+    // La tapa de lo que suena: 48 cuadros de una vuelta.
+    in property <image> disco;
+    in property <bool> girar: true;
+    in property <bool> deslizar: true;
+    in property <float> avance;
+    callback anterior();
+    callback volumen-musica(int);
+    // Iconos de la bandeja que quedan a la vista.
+    in property <[AppMenu]> fijos;
+    callback fijo-clic(int);
+    callback fijo-derecho(int);
+    callback fijo-doble(int);
 
     Rectangle { y: 0; height: 1px; background: Tema.borde; }
 
     // Inicio: pegado a la esquina, sin pixeles muertos.
     Boton {
-        x: 0; y: 0; width: 48px; height: parent.height;
+        x: 0; y: 0; width: root.ancho-inicio; height: parent.height;
         etiqueta: "Inicio"; resaltado: root.menu-abierto;
         clic => { root.inicio(); }
         // Al pasar el mouse el sello se estampa: baja un poco y vuelve.
@@ -211,37 +252,56 @@ export component Barra inherits Window {
     }
 
     izquierda := HorizontalLayout {
-        x: 56px; width: self.preferred-width; height: parent.height;
+        x: root.ancho-inicio + 8px; width: self.preferred-width; height: parent.height;
         spacing: 12px;
         if root.ver-equipo || root.ver-gpu: Boton {
             width: medidores.preferred-width + 16px;
-            etiqueta: "Abrir el Administrador de tareas"; clic => { root.tareas(); }
+            etiqueta: "Abrir Rendimiento en el Administrador de tareas"; clic => { root.tareas(); }
             medidores := HorizontalLayout {
-                x: 8px; width: self.preferred-width;
-                if root.ver-equipo: Chico { text: "CPU " + root.cpu + "%"; color: Tema.suave; width: 57px; }
-                if root.ver-equipo: Chico { text: "RAM " + root.ram + "%"; color: Tema.suave; width: 57px; }
-                if root.ver-gpu: Chico { text: "GPU " + (root.gpu < 0 ? "…" : root.gpu + "%"); color: Tema.suave; width: 55px; }
+                x: 8px; width: self.preferred-width; spacing: 10px;
+                if root.ver-equipo: Medidor { nombre: "CPU"; valor: root.cpu; letra: root.letra; }
+                if root.ver-equipo: Medidor { nombre: "RAM"; valor: root.ram; letra: root.letra; }
+                if root.ver-gpu: Medidor { nombre: "GPU"; valor: root.gpu; letra: root.letra; }
             }
         }
         if root.ver-internet: VerticalLayout {
-            alignment: center; width: 70px;
-            Chico { text: "↓ " + root.baja; color: Tema.suave; font-size: 10px; }
-            Chico { text: "↑ " + root.sube; color: Tema.suave; font-size: 10px; }
+            alignment: center; width: root.ancho-internet;
+            Chico { text: "↓ " + root.baja; color: Tema.suave; font-size: root.letra - 1px; }
+            Chico { text: "↑ " + root.sube; color: Tema.suave; font-size: root.letra - 1px; }
         }
         if root.cancion != "": HorizontalLayout {
-            Boton { width: 32px; etiqueta: root.sonando ? "Pausar" : "Reproducir"; clic => { root.pausa(); }
-                Glifo { text: root.sonando ? "\u{E769}" : "\u{E768}"; } }
-            Boton { width: 32px; etiqueta: "Siguiente"; clic => { root.siguiente(); }
-                Glifo { text: "\u{E893}"; } }
+            Boton { width: 28px; etiqueta: "Anterior"; clic => { root.anterior(); }
+                Glifo { text: "\u{E892}"; font-size: 12px; } }
+            // La tapa gira mientras suena y es el boton de pausa.
+            pausar := Boton {
+                width: root.icono + 14px; etiqueta: root.sonando ? "Pausar" : "Reproducir"; liso: con-tapa; clic => { root.pausa(); }
+                rueda(d) => { root.volumen-musica(d); }
+                property <bool> con-tapa: root.disco.width > 0;
+                property <int> lado: root.disco.height;
+                property <int> cuadro;
+                Timer { interval: 83ms; running: pausar.con-tapa && root.sonando && root.animado && root.girar; triggered => { pausar.cuadro = Math.mod(pausar.cuadro + 1, 48); } }
+                if pausar.con-tapa: Image {
+                    source: root.disco; width: pausar.lado * 1phx; height: pausar.lado * 1phx;
+                    source-clip-x: root.girar ? pausar.cuadro * pausar.lado : 0; source-clip-width: pausar.lado; source-clip-height: pausar.lado;
+                }
+                // Con el mouse encima o en pausa se ve que hace el clic.
+                if pausar.con-tapa && (pausar.encima || !root.sonando): Rectangle {
+                    width: pausar.lado * 1phx; height: self.width; border-radius: self.width / 2; background: Tema.fondo.with-alpha(72%);
+                }
+                if !pausar.con-tapa || pausar.encima || !root.sonando: Glifo { text: root.sonando ? "\u{E769}" : "\u{E768}"; font-size: pausar.con-tapa ? 11px : 14px; }
+            }
+            Boton { width: 28px; etiqueta: "Siguiente"; clic => { root.siguiente(); }
+                Glifo { text: "\u{E893}"; font-size: 12px; } }
             tema := Boton {
                 width: min(nombre.preferred-width + 16px, root.para-cancion);
-                etiqueta: "Música: " + root.cancion; resaltado: root.musica-abierta; clic => { root.musica(); }
+                etiqueta: "Música: " + root.cancion + ". La rueda cambia su volumen"; resaltado: root.musica-abierta; clic => { root.musica(); }
                 clic-derecho => { root.origen-musica(); }
+                rueda(d) => { root.volumen-musica(d); }
                 // Solo mide el ancho completo.
-                nombre := Chico { visible: false; text: root.cancion; }
+                nombre := Chico { visible: false; text: root.cancion; font-size: root.letra; }
                 // Un nombre que no entra pasa de derecha a izquierda, con una pausa al comienzo de cada vuelta.
                 property <bool> larga: nombre.preferred-width > self.width - 16px;
-                property <bool> pasa: larga && root.animado && (root.sonando || self.encima);
+                property <bool> pasa: larga && root.animado && root.deslizar && (root.sonando || self.encima);
                 property <length> vuelta: nombre.preferred-width + 40px;
                 property <length> paso-texto;
                 changed pasa => { paso-texto = 0px; }
@@ -251,12 +311,13 @@ export component Barra inherits Window {
                     triggered => { tema.paso-texto = tema.paso-texto >= tema.vuelta + 60px ? 1px : tema.paso-texto + 1px; }
                 }
                 Rectangle {
-                    x: 8px; width: parent.width - 16px; clip: true;
+                    x: 8px; y: -2px; width: parent.width - 16px; clip: true;
                     // Los primeros 60 pasos son la pausa.
                     property <length> x0: -max(0px, tema.paso-texto - 60px);
-                    Chico { x: parent.x0; width: tema.pasa ? nombre.preferred-width : parent.width; text: root.cancion; color: Tema.suave; overflow: tema.pasa ? clip : elide; }
-                    if tema.pasa: Chico { x: parent.x0 + tema.vuelta; text: root.cancion; color: Tema.suave; }
+                    Chico { x: parent.x0; width: tema.pasa ? nombre.preferred-width : parent.width; text: root.cancion; color: Tema.suave; font-size: root.letra; overflow: tema.pasa ? clip : elide; }
+                    if tema.pasa: Chico { x: parent.x0 + tema.vuelta; text: root.cancion; color: Tema.suave; font-size: root.letra; }
                 }
+                if root.avance > 0: Linea { x: 8px; width: parent.width - 16px; y: root.linea-y; valor: root.avance; }
             }
         }
     }
@@ -295,28 +356,35 @@ export component Barra inherits Window {
             etiqueta: p.nombre + " en uso: " + p.quien; clic => { root.privacidad(p.pagina); }
             Glifo { text: p.glifo; color: Tema.rojo; }
         }
-        Boton { width: 32px; etiqueta: "Íconos ocultos"; resaltado: root.bandeja-abierta; clic => { root.bandeja(); }
+        for f[i] in root.fijos: Boton {
+            width: 30px; etiqueta: f.nombre;
+            clic => { root.fijo-clic(i); }
+            clic-derecho => { root.fijo-derecho(i); }
+            doble-clic => { root.fijo-doble(i); }
+            Image { source: f.icono; width: min(18px, self.source.width * 1phx); height: self.width; }
+        }
+        Boton { width: 28px; etiqueta: "Íconos ocultos"; resaltado: root.bandeja-abierta; clic => { root.bandeja(); }
             Glifo { text: root.bandeja-abierta ? "\u{E70D}" : "\u{E70E}"; font-size: 10px; } }
         Boton {
-            width: root.bateria >= 0 ? 124px : 80px; resaltado: root.ajustes-abierto;
+            width: root.bateria >= 0 ? 108px : 60px; resaltado: root.ajustes-abierto;
             etiqueta: "Ajustes rápidos. " + root.red-nombre + ", volumen " + root.volumen + "%";
             clic => { root.ajustes(); }
             rueda(d) => { root.cambiar-volumen(d); }
             HorizontalLayout {
-                alignment: center; spacing: 6px;
+                alignment: center; spacing: 10px;
                 Glifo { text: root.red-icono; }
-                Glifo { text: root.silencio ? "\u{E74F}" : "\u{E767}"; }
-                Chico { text: root.volumen + "%"; color: root.silencio ? Tema.suave : Tema.texto; }
+                // El dibujo ya dice cuanto hay. El numero sale en el cartel al girar la rueda.
+                Glifo { text: root.silencio ? "\u{E74F}" : root.volumen == 0 ? "\u{E992}" : root.volumen < 34 ? "\u{E993}" : root.volumen < 67 ? "\u{E994}" : "\u{E995}"; }
                 if root.bateria >= 0: Glifo { text: "\u{E83F}"; }
-                if root.bateria >= 0: Chico { text: root.bateria + "%"; }
+                if root.bateria >= 0: Chico { text: root.bateria + "%"; font-size: root.letra; }
             }
         }
         Boton {
-            width: 84px; etiqueta: root.hora + ", " + root.fecha; resaltado: root.calendario-abierto; clic => { root.calendario(); }
+            width: max(root.letra * 6.4, max(la-hora.preferred-width, la-fecha.preferred-width) + 20px); etiqueta: root.hora + ", " + root.fecha; resaltado: root.calendario-abierto; clic => { root.calendario(); }
             VerticalLayout {
                 alignment: center; padding-right: 10px;
-                Chico { text: root.hora; horizontal-alignment: right; }
-                Chico { text: root.fecha; horizontal-alignment: right; }
+                la-hora := Chico { text: root.hora; horizontal-alignment: right; font-size: root.letra; }
+                la-fecha := Chico { text: root.fecha; horizontal-alignment: right; color: Tema.suave; font-size: root.letra - 1px; }
             }
         }
         // Hasta el ultimo pixel de la esquina, como en Windows.
@@ -341,14 +409,9 @@ export component Menu inherits Emergente {
     in-out property <string> busqueda <=> campo.text;
     in-out property <int> elegida;
     in-out property <bool> todas;
-    // Cuantas de las primeras son ancladas. Las demas son las mas usadas.
-    in property <int> fijas;
     out property <length> alto: cuerpo.preferred-height;
     property <bool> compacto: campo.text == "" && !todas;
-    property <int> corte: compacto ? min(fijas, apps.length) : apps.length;
-    property <int> filas-fijas: ceil(corte / columnas);
-    property <bool> con-usadas: corte < apps.length;
-    property <length> largo: (filas-fijas + (con-usadas ? ceil((apps.length - corte) / columnas) : 0)) * lado-y + (con-usadas ? 36px : 0px);
+    property <length> largo: ceil(apps.length / columnas) * lado-y;
     callback buscar(string);
     callback abrir(int);
     callback anclar(int);
@@ -359,13 +422,11 @@ export component Menu inherits Emergente {
     callback opciones();
     callback cerrar();
     callback salir();
-    property <int> columnas: 6;
+    property <int> columnas: 4;
     property <length> lado-x: lista.width / columnas;
-    property <length> lado-y: 88px;
-    pure function lugar-x(i: int) -> length { return Math.mod(i < corte ? i : i - corte, columnas) * lado-x; }
-    pure function lugar-y(i: int) -> length {
-        return i < corte ? floor(i / columnas) * lado-y : filas-fijas * lado-y + 36px + floor((i - corte) / columnas) * lado-y;
-    }
+    property <length> lado-y: 100px;
+    pure function lugar-x(i: int) -> length { return Math.mod(i, columnas) * lado-x; }
+    pure function lugar-y(i: int) -> length { return floor(i / columnas) * lado-y; }
 
     // Menu de clic derecho: de que app, donde, y que renglon esta marcado con el teclado.
     in-out property <int> menu-de: -1;
@@ -393,12 +454,12 @@ export component Menu inherits Emergente {
     }
 
     // La anclada que se arrastra, cuanto se corrio y donde caeria.
-    property <int> llevada: -1;
+    out property <int> llevada: -1;
     property <length> llevada-x;
     property <length> llevada-y;
     property <int> meta: destino(llevada, llevada-x, llevada-y);
     pure function destino(i: int, dx: length, dy: length) -> int {
-        return max(0, min(corte - 1, max(0, min(columnas - 1, Math.mod(i, columnas) + round(dx / lado-x))) + max(0, floor(i / columnas) + round(dy / lado-y)) * columnas));
+        return max(0, min(apps.length - 1, max(0, min(columnas - 1, Math.mod(i, columnas) + round(dx / lado-x))) + max(0, floor(i / columnas) + round(dy / lado-y)) * columnas));
     }
     changed apps => { llevada = -1; menu-de = -1; }
 
@@ -411,13 +472,7 @@ export component Menu inherits Emergente {
         campo.focus();
     }
     function mover(d: int) {
-        if d == columnas && elegida < corte && elegida + d >= corte && con-usadas && floor(elegida / columnas) == filas-fijas - 1 {
-            elegida = min(apps.length - 1, corte + Math.mod(elegida, columnas));
-        } else if d == -columnas && elegida >= corte && elegida - columnas < corte && corte > 0 {
-            elegida = min(corte - 1, (filas-fijas - 1) * columnas + elegida - corte);
-        } else {
-            elegida = max(0, min(apps.length - 1, elegida + d));
-        }
+        elegida = max(0, min(apps.length - 1, elegida + d));
         if lugar-y(elegida) + lista.content-y < 0 {
             lista.content-y = -lugar-y(elegida);
         } else if lugar-y(elegida) + lado-y + lista.content-y > lista.height {
@@ -485,7 +540,8 @@ export component Menu inherits Emergente {
             lista := Flickable {
                 content-width: self.width;
                 content-height: root.largo;
-                preferred-height: root.compacto ? max(60px, root.largo) : 406px;
+                // Con pocas ancladas no queda aplastado; con muchas asoma media fila: se nota que hay mas.
+                preferred-height: root.compacto ? max(300px, min(450px, root.largo)) : 400px;
                 vertical-stretch: 1;
                 // Con las ancladas a la vista, arrastrar las ordena. La rueda sigue desplazando.
                 interactive: !root.compacto;
@@ -493,7 +549,6 @@ export component Menu inherits Emergente {
                     x: root.lugar-x(root.meta) + 2px; y: root.lugar-y(root.meta) + 2px; width: root.lado-x - 4px; height: root.lado-y - 4px;
                     border-radius: 6px; border-width: 2px; border-color: Tema.rojo;
                 }
-                if root.con-usadas: Text { x: 0; y: root.filas-fijas * root.lado-y; height: 36px; text: "Más usadas"; color: Tema.texto; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                 if root.apps.length == 0: Text {
                     y: 24px; width: lista.width; horizontal-alignment: center; color: Tema.suave; font-size: 13px;
                     text: campo.text != "" ? "No hay programas con ese nombre" : root.todas ? "Cargando programas" : "Todavía no hay apps ancladas";
@@ -504,28 +559,27 @@ export component Menu inherits Emergente {
                     etiqueta: a.nombre; resaltado: i == root.elegida;
                     clic => { root.abrir(i); }
                     clic-derecho => { root.abrir-menu(i, self.punto-x, self.punto-y); }
-                    movible: root.compacto && i < root.corte;
+                    movible: root.compacto;
                     arrastre(x, y) => { root.llevada-x = x; root.llevada-y = y; root.llevada = i; }
                     cortado => { root.llevada = -1; }
                     arrastrado(x, y) => { root.llevada = -1; root.mover-anclada(i, root.destino(i, x, y)); }
                     rueda(d) => { lista.content-y = max(min(0px, lista.height - lista.content-height), min(0px, lista.content-y + d * 70px)); }
-                    Icono { y: 12px; lado: 32px; source: a.icono; opacity: i == root.llevada ? 0.3 : 1; }
-                    if a.abierta: Rectangle { y: 46px; width: 4px; height: 4px; border-radius: 2px; background: Tema.rojo; }
-                    Text { y: 50px; x: 6px; width: parent.width - 12px; height: 32px; text: a.nombre; color: Tema.texto; font-size: 11px;
+                    Icono { y: 14px; lado: 40px; source: a.icono; opacity: i == root.llevada ? 0.3 : 1; }
+                    if a.abierta: Rectangle { y: 57px; width: 4px; height: 4px; border-radius: 2px; background: Tema.rojo; }
+                    Text { y: 62px; x: 6px; width: parent.width - 12px; height: 34px; text: a.nombre; color: Tema.texto; font-size: 12px;
                         horizontal-alignment: center; wrap: word-wrap; overflow: elide; }
                 }
                 if root.llevada >= 0 && root.llevada < root.apps.length: Icono {
-                    x: root.lugar-x(root.llevada) + root.llevada-x + (root.lado-x - 32px) / 2; y: root.lugar-y(root.llevada) + root.llevada-y + 12px;
-                    lado: 32px; source: root.apps[root.llevada].icono;
+                    x: root.lugar-x(root.llevada) + root.llevada-x + (root.lado-x - 40px) / 2; y: root.lugar-y(root.llevada) + root.llevada-y + 14px;
+                    lado: 40px; source: root.apps[root.llevada].icono;
                 }
             }
+            Chico { height: 16px; text: root.compacto && root.apps.length > 1 ? "Clic derecho: más acciones. Arrastrá para ordenar" : "Clic derecho: más acciones"; color: Tema.suave; horizontal-alignment: center; }
             HorizontalLayout {
-                height: 30px;
-                Chico { text: root.compacto && root.corte > 1 ? "Clic derecho: más acciones. Arrastrá para ordenar" : "Clic derecho: más acciones"; color: Tema.suave; horizontal-stretch: 1; }
-                Boton { width: 84px; margen: 0px; base: Tema.tarjeta; etiqueta: "Opciones"; clic => { root.opciones(); }
+                height: 36px; spacing: 8px;
+                Boton { horizontal-stretch: 1; margen: 0px; base: Tema.tarjeta; etiqueta: "Opciones"; clic => { root.opciones(); }
                     Chico { text: "Opciones"; } }
-                Rectangle { width: 8px; }
-                Boton { width: 184px; margen: 0px; base: Tema.tarjeta; etiqueta: "Volver a la barra de Windows"; clic => { root.salir(); }
+                Boton { horizontal-stretch: 1; margen: 0px; base: Tema.tarjeta; etiqueta: "Volver a la barra de Windows"; clic => { root.salir(); }
                     Chico { text: "Volver a la barra de Windows"; } }
             }
         }
@@ -700,28 +754,37 @@ export component Bandeja inherits Emergente {
     callback clic-derecho(int);
     callback doble-clic(int);
     callback ver-original();
+    // Se tocan los que tienen que quedar a la vista en la barra. En `abierta` viene si ya lo estan.
+    in-out property <bool> eligiendo;
+    callback elegir(int);
+    callback cambio-eleccion();
+    function ver-eleccion(si: bool) { eligiendo = si; cambio-eleccion(); }
     callback cerrar();
     public function preparar() { sobre = -1; foco.focus(); }
     foco := FocusScope {
-        key-pressed(e) => { if e.text == Key.Escape { root.cerrar(); return accept; } reject }
+        key-pressed(e) => { if e.text == Key.Escape { if root.eligiendo { root.ver-eleccion(false); } else { root.cerrar(); } return accept; } reject }
         cuerpo := VerticalLayout {
             padding: 12px; spacing: 6px;
+            if root.eligiendo: Chico { height: 18px; text: "Tocá los que querés en la barra"; horizontal-alignment: center; }
             Rectangle {
                 height: max(1, ceil(root.iconos.length / 5)) * 44px;
                 if root.iconos.length == 0: Chico { text: "No hay íconos ocultos"; color: Tema.suave; }
                 for a[i] in root.iconos: Boton {
                     x: Math.mod(i, 5) * 44px; y: floor(i / 5) * 44px; width: 44px; height: 44px;
-                    etiqueta: a.nombre;
+                    etiqueta: a.nombre + (root.eligiendo ? (a.abierta ? ", en la barra" : ", oculto") : ""); resaltado: root.eligiendo && a.abierta;
                     changed encima => { if self.encima { root.sobre = i; } else if root.sobre == i { root.sobre = -1; } }
-                    clic => { root.clic(i); }
-                    clic-derecho => { root.clic-derecho(i); }
-                    doble-clic => { root.doble-clic(i); }
+                    clic => { if root.eligiendo { root.elegir(i); } else { root.clic(i); } }
+                    clic-derecho => { if !root.eligiendo { root.clic-derecho(i); } }
+                    doble-clic => { if !root.eligiendo { root.doble-clic(i); } }
+                    if root.eligiendo && a.abierta: Rectangle { y: parent.height - 6px; width: 18px; height: 3px; border-radius: 1.5px; background: Tema.rojo; }
                     Image { source: a.icono; width: min(20px, self.source.width * 1phx); height: self.width; }
                 }
             }
             Chico { height: 18px; color: Tema.suave; horizontal-alignment: center; overflow: elide;
-                text: root.sobre >= 0 && root.sobre < root.iconos.length ? root.iconos[root.sobre].nombre : root.iconos.length > 0 ? "Clic derecho: más acciones" : ""; }
-            Boton { height: 30px; margen: 0px; base: Tema.tarjeta; etiqueta: "Ver la barra de Windows unos segundos"; clic => { root.ver-original(); }
+                text: root.sobre >= 0 && root.sobre < root.iconos.length ? root.iconos[root.sobre].nombre : root.iconos.length > 0 && !root.eligiendo ? "Clic derecho: más acciones" : ""; }
+            Boton { height: 30px; margen: 0px; base: Tema.tarjeta; etiqueta: root.eligiendo ? "Terminar de elegir" : "Elegir qué íconos quedan en la barra"; clic => { root.ver-eleccion(!root.eligiendo); }
+                Chico { text: root.eligiendo ? "Listo" : "Elegir los de la barra"; } }
+            if !root.eligiendo: Boton { height: 30px; margen: 0px; base: Tema.tarjeta; etiqueta: "Ver la barra de Windows unos segundos"; clic => { root.ver-original(); }
                 Chico { text: "Ver la barra de Windows"; } }
         }
     }
@@ -828,12 +891,24 @@ component Interruptor inherits Rectangle {
     }
 }
 
+component Titulito inherits Chico { height: 30px; color: Tema.suave; }
+
+component Opcion inherits Boton {
+    in property <string> texto;
+    in property <string> grupo;
+    in property <bool> elegida;
+    horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; margen: 0px; base: Tema.tarjeta; resaltado: elegida;
+    etiqueta: grupo + ": " + texto + (elegida ? ", activado" : "");
+    Chico { text: root.texto; }
+    if root.elegida: Rectangle { y: parent.height - 5px; width: 18px; height: 3px; border-radius: 1.5px; background: Tema.rojo; }
+}
+
 export component Opciones inherits Emergente {
     title: "Opciones Shitakoi";
     // La vista de iconos reemplaza a las opciones dentro de la misma ventana.
     in-out property <bool> iconos;
     in property <string> version;
-    out property <length> alto: iconos ? 208px + alto-galeria + (con-imagen ? 42px + (forma > 0 ? 200px : 0px) : 0px) + (aviso != "" ? 22px : 0px) : 416px;
+    out property <length> alto: iconos ? 208px + alto-galeria + (con-imagen ? 42px + (forma > 0 ? 200px : 0px) : 0px) + (aviso != "" ? 22px : 0px) : (minimo < 3 ? 580px : 516px) + (musica ? 40px : 0px);
     // Cual se usa en Inicio: primero los dibujos de fabrica, despues las imagenes propias.
     in property <int> dibujo;
     out property <int> fabrica: 13;
@@ -860,7 +935,17 @@ export component Opciones inherits Emergente {
     in property <bool> gpu;
     in property <bool> internet;
     in property <bool> musica;
+    in property <bool> girar;
+    in property <bool> deslizar;
     in property <bool> inicio;
+    // 1 chica, 2 mediana, 3 grande.
+    in property <int> tamano;
+    // La mas chica que se puede: Windows ya reserva ese espacio y no deja usar menos.
+    in property <int> minimo: 1;
+    in property <int> reloj;
+    in property <bool> segundos;
+    in property <bool> dia;
+    callback descargas();
     in property <image> imagen-inicio;
     in property <string> aviso;
     // Recorte de la imagen: 0 completa, 1 cuadrado, 2 circulo. Centro en milesimas y acercamiento de 0 a 100.
@@ -916,11 +1001,21 @@ export component Opciones inherits Emergente {
             }
             HorizontalLayout {
                 height: 34px; spacing: 6px;
-                for t[i] in ["Como Windows", "Oscuro", "Claro"]: Boton {
-                    horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; margen: 0px; base: Tema.tarjeta; resaltado: root.tema == i; etiqueta: "Tema: " + t; clic => { root.cambiar("tema", i); }
-                    Chico { text: t; }
-                    if root.tema == i: Rectangle { y: parent.height - 5px; width: 18px; height: 3px; border-radius: 1.5px; background: Tema.rojo; }
-                }
+                for t[i] in ["Como Windows", "Oscuro", "Claro"]: Opcion { texto: t; grupo: "Tema"; elegida: root.tema == i; clic => { root.cambiar("tema", i); } }
+            }
+            if root.minimo < 3: Titulito { text: "Tamaño de la barra"; }
+            if root.minimo < 3: HorizontalLayout {
+                height: 34px; spacing: 6px;
+                for t[i] in root.minimo < 2 ? ["Chica", "Mediana", "Grande"] : ["Mediana", "Grande"]: Opcion { texto: t; grupo: "Tamaño"; elegida: root.tamano == i + root.minimo; clic => { root.cambiar("tamano", i + root.minimo); } }
+            }
+            Titulito { text: "Reloj"; }
+            HorizontalLayout {
+                height: 34px; spacing: 6px;
+                Opcion { texto: "24 h"; grupo: "Reloj"; elegida: root.reloj == 24; clic => { root.cambiar("reloj", 24); } }
+                Opcion { texto: "12 h"; grupo: "Reloj"; elegida: root.reloj == 12; clic => { root.cambiar("reloj", 12); } }
+                Rectangle { width: 1px; background: Tema.borde; }
+                Opcion { texto: "Segundos"; grupo: "Reloj"; elegida: root.segundos; clic => { root.cambiar("segundos", root.segundos ? 0 : 1); } }
+                Opcion { texto: "Día"; grupo: "Reloj"; elegida: root.dia; clic => { root.cambiar("dia", root.dia ? 0 : 1); } }
             }
             Rectangle { height: 10px; }
             Interruptor { texto: "Apps al centro"; valor: root.centro; cambiar(v) => { root.cambiar("centro", v ? 1 : 0); } }
@@ -928,6 +1023,11 @@ export component Opciones inherits Emergente {
             Interruptor { texto: "GPU"; valor: root.gpu; cambiar(v) => { root.cambiar("gpu", v ? 1 : 0); } }
             Interruptor { texto: "Velocidad de internet"; valor: root.internet; cambiar(v) => { root.cambiar("internet", v ? 1 : 0); } }
             Interruptor { texto: "Música"; valor: root.musica; cambiar(v) => { root.cambiar("musica", v ? 1 : 0); } }
+            if root.musica: HorizontalLayout {
+                height: 40px; padding-top: 2px; padding-bottom: 4px; padding-left: 10px; spacing: 6px;
+                Opcion { texto: "Tapa que gira"; grupo: "Música"; elegida: root.girar; clic => { root.cambiar("girar", root.girar ? 0 : 1); } }
+                Opcion { texto: "Nombre que se mueve"; grupo: "Música"; elegida: root.deslizar; clic => { root.cambiar("deslizar", root.deslizar ? 0 : 1); } }
+            }
             Rectangle {
                 height: 44px;
                 Boton {
@@ -944,6 +1044,11 @@ export component Opciones inherits Emergente {
                 }
             }
             Interruptor { texto: "Iniciar con Windows"; valor: root.inicio; cambiar(v) => { root.cambiar("inicio", v ? 1 : 0); } }
+            Boton {
+                height: 36px; etiqueta: "Buscar una versión nueva en el navegador"; clic => { root.descargas(); }
+                Text { x: 10px; text: "Buscar una versión nueva"; color: Tema.texto; font-size: 12px; }
+                Glifo { x: parent.width - 26px; width: 16px; text: "\u{E8A7}"; font-size: 12px; color: Tema.suave; }
+            }
         }
         if root.iconos: VerticalLayout {
             padding: 20px;
@@ -1043,14 +1148,73 @@ export component Indicador inherits Emergente {
     title: "Volumen Shitakoi";
     in property <int> volumen;
     in property <bool> silencio;
+    // Volumen de la app que suena, o -1 si es el general.
+    in property <int> musica: -1;
+    property <int> valor: musica >= 0 ? musica : volumen;
+    property <bool> mudo: silencio && musica < 0;
     HorizontalLayout {
         padding: 16px; spacing: 12px;
-        Glifo { text: root.silencio ? "\u{E74F}" : "\u{E767}"; font-size: 16px; }
+        Glifo { text: root.musica >= 0 ? "\u{EC4F}" : root.mudo ? "\u{E74F}" : "\u{E767}"; font-size: 16px; }
         Rectangle {
             Rectangle { height: 4px; border-radius: 2px; background: Tema.borde; }
-            Rectangle { x: 0; height: 4px; border-radius: 2px; width: parent.width * root.volumen / 100; background: root.silencio ? Tema.suave : Tema.rojo; }
+            Rectangle { x: 0; height: 4px; border-radius: 2px; width: parent.width * root.valor / 100; background: root.mudo ? Tema.suave : Tema.rojo; }
         }
-        Text { width: 30px; text: root.volumen; color: Tema.texto; font-size: 13px; horizontal-alignment: right; vertical-alignment: center; }
+        Text { width: 30px; text: root.valor; color: Tema.texto; font-size: 13px; horizontal-alignment: right; vertical-alignment: center; }
+    }
+}
+
+// La linea de la cancion. Se toca o se arrastra, y recien al soltar se le pide el minuto al reproductor.
+component Recorrido inherits FocusScope {
+    in property <float> avance;
+    in property <float> segundos;
+    in property <string> dura;
+    // Hay reproductores que no dejan cambiar el minuto.
+    in property <bool> movible;
+    callback ir(float);
+    // Lo elegido, de 0 a 1. Queda a la vista hasta que el reproductor lo toma.
+    property <float> elegido: -1;
+    property <float> visto: elegido >= 0 ? elegido : avance;
+    property <int> van: floor(visto * segundos + 0.01);
+    function pedir(v: float) {
+        // El final justo saltaria de cancion.
+        elegido = max(0, min(1 - 1 / max(1, segundos), v));
+        root.ir(elegido * segundos);
+        espera.restart();
+    }
+    public function soltar() { elegido = -1; }
+    espera := Timer { interval: 1200ms; running: false; triggered => { self.running = false; if !ta.pressed { root.elegido = -1; } } }
+    enabled: movible;
+    accessible-role: slider;
+    accessible-label: "Minuto de la canción";
+    accessible-value: van;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: segundos;
+    accessible-value-step: 5;
+    accessible-action-increment => { if root.movible { root.pedir(root.visto + 5 / root.segundos); } }
+    accessible-action-decrement => { if root.movible { root.pedir(root.visto - 5 / root.segundos); } }
+    accessible-action-set-value(v) => { if root.movible && v.is-float() { root.pedir(v.to-float() / root.segundos); } }
+    key-pressed(e) => {
+        if e.text == Key.RightArrow { root.pedir(root.visto + 5 / root.segundos); return accept; }
+        if e.text == Key.LeftArrow { root.pedir(root.visto - 5 / root.segundos); return accept; }
+        reject
+    }
+    Rectangle { y: 0; height: 4px; border-radius: 2px; background: Tema.borde; }
+    Rectangle { x: 0; y: 0; height: 4px; border-radius: 2px; width: root.movible ? punto.x + 6px : parent.width * root.visto; background: Tema.rojo; }
+    punto := Rectangle {
+        visible: root.movible; x: (parent.width - 12px) * root.visto; y: -4px; width: 12px; height: 12px; border-radius: 6px; background: Tema.rojo;
+        border-width: root.has-focus || ta.has-hover ? 2px : 0px; border-color: Tema.texto;
+    }
+    Chico { x: 0; y: 10px; height: 14px; text: floor(root.van / 60) + ":" + (Math.mod(root.van, 60) < 10 ? "0" : "") + Math.mod(root.van, 60); color: root.elegido >= 0 ? Tema.texto : Tema.suave; }
+    Chico { x: parent.width - self.width; y: 10px; height: 14px; text: root.dura; color: Tema.suave; }
+    ta := TouchArea {
+        y: -10px; height: 34px; enabled: root.movible;
+        function seguir() { root.elegido = max(0, min(1, (self.mouse-x - 6px) / (self.width - 12px))); }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.focus(); self.seguir(); }
+            if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.elegido >= 0 { root.pedir(root.elegido); }
+            if e.kind == PointerEventKind.cancel { root.elegido = -1; }
+        }
+        moved => { if self.pressed && root.elegido >= 0 { self.seguir(); } }
     }
 }
 
@@ -1061,8 +1225,12 @@ export component Musica inherits Emergente {
     in property <string> titulo;
     in property <string> artista;
     in property <bool> sonando;
-    in property <string> va;
     in property <string> dura;
+    in property <float> segundos;
+    in property <bool> movible;
+    callback ir(float);
+    // Otra cancion: lo que se estaba eligiendo era de la anterior.
+    changed titulo => { recorrido.soltar(); }
     // De 0 a 1. Sin duracion conocida (una radio) no hay barra.
     in property <float> avance;
     callback anterior();
@@ -1095,11 +1263,10 @@ export component Musica inherits Emergente {
             }
             Rectangle {
                 height: 22px;
-                if root.dura != "": Rectangle {
-                    Rectangle { y: 0; height: 4px; border-radius: 2px; background: Tema.borde; }
-                    Rectangle { x: 0; y: 0; height: 4px; border-radius: 2px; width: parent.width * root.avance; background: Tema.rojo; }
-                    Chico { x: 0; y: 8px; height: 14px; text: root.va; color: Tema.suave; }
-                    Chico { x: parent.width - self.width; y: 8px; height: 14px; text: root.dura; color: Tema.suave; }
+                recorrido := Recorrido {
+                    visible: root.dura != ""; movible: root.movible && root.dura != "";
+                    avance: root.avance; segundos: root.segundos; dura: root.dura;
+                    ir(s) => { root.ir(s); }
                 }
             }
             HorizontalLayout {

@@ -22,6 +22,8 @@ pub struct Registro {
     pub icono: Option<Icono>,
     /// Solo en los que encontro `buscar_faltantes`: no se sabe que mensaje espera la app.
     exe: String,
+    /// Archivo del programa, para recordar cuales quedan a la vista.
+    pub app: String,
 }
 
 /// Lo que manda Shell_NotifyIcon, ya leido.
@@ -195,6 +197,17 @@ pub fn escuchar(al_cambiar: fn()) {
     }
 }
 
+/// Deja que Windows reciba de primera mano lo que pide esta misma app: a traves de la ventana propia no le llega.
+pub fn sin_intermediario(f: impl FnOnce()) {
+    let v = HWND(PROPIA.load(Relaxed) as _);
+    if v.is_invalid() {
+        return f();
+    }
+    unsafe { _ = SetWindowPos(v, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    f();
+    adelante(v);
+}
+
 fn adelante(v: HWND) {
     unsafe { _ = SetWindowPos(v, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
 }
@@ -254,6 +267,11 @@ pub fn buscar_faltantes(lado: i32) {
 pub fn iconos() -> Vec<Registro> {
     let mut l = ICONOS.lock().unwrap();
     l.retain(|r| unsafe { IsWindow(Some(HWND(r.ventana as _))) }.as_bool());
+    for r in l.iter_mut().filter(|r| r.app.is_empty()) {
+        let mut p = 0;
+        unsafe { GetWindowThreadProcessId(HWND(r.ventana as _), Some(&mut p)) };
+        r.app = sistema::exe_de(p).rsplit('\\').next().unwrap_or_default().to_lowercase();
+    }
     l.iter().filter(|r| !r.oculto && r.icono.is_some() && !r.guid.is_some_and(|g| REPETIDOS.contains(&guid(&g)))).cloned().collect()
 }
 

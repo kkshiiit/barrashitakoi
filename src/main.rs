@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
@@ -82,6 +82,7 @@ enum Orden {
     Abrir,
     Anclar,
     Quitar,
+    Finalizar,
     Cerrar,
 }
 
@@ -102,6 +103,9 @@ struct Ui {
     propias: Vec<Propia>,
     miniaturas_propias: HashMap<String, Dibujo>,
     en_bandeja: Vec<bandeja::Registro>,
+    /// Los que quedan a la vista en la barra, y los programas elegidos.
+    en_barra: Vec<bandeja::Registro>,
+    fijos: Vec<String>,
     /// De que app es la cancion que se ve, y su titulo.
     suena: (String, String),
     puestos: Vec<String>,
@@ -109,9 +113,6 @@ struct Ui {
     /// Cuadros de la imagen de Inicio y numero de la animacion en curso.
     inicio: Vec<(Image, Duration)>,
     inicio_vez: u32,
-    /// Veces que se uso cada programa, y cuando se guardo.
-    uso: HashMap<String, u32>,
-    uso_guardado: Instant,
     indicador: Indicador,
     abierto: Option<Abierto>,
     selector: Selector,
@@ -185,6 +186,22 @@ fn en_ui(f: impl FnOnce() + Send + 'static) {
 
 fn modelo<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
+}
+
+/// Cambia solo las filas distintas. Un modelo nuevo rehace los botones y pierden el mouse y el clic a medio hacer.
+fn actualizar<T: Clone + PartialEq + 'static>(m: ModelRc<T>, filas: Vec<T>) -> ModelRc<T> {
+    let Some(v) = m.as_any().downcast_ref::<VecModel<T>>() else { return modelo(filas) };
+    while v.row_count() > filas.len() {
+        v.remove(v.row_count() - 1);
+    }
+    for (i, f) in filas.into_iter().enumerate() {
+        match v.row_data(i) {
+            None => v.push(f),
+            Some(a) if a != f => v.set_row_data(i, f),
+            _ => {}
+        }
+    }
+    m
 }
 
 /// Minusculas y sin acentos, para buscar.
@@ -330,9 +347,29 @@ fn ventana_id(w: &slint::Window) -> Option<isize> {
     }
 }
 
-/// Lado de los iconos, igual que en barra.slint.
+/// Lado de los iconos chicos: volumen por app y barra chica.
 const ICONO_BARRA: f32 = 18.0;
-const ICONO_MENU: f32 = 32.0;
+/// Alto de la barra sin escalar, el que esta en uso.
+static ALTO: AtomicI32 = AtomicI32::new(32);
+
+/// Lado de los iconos de la barra segun su alto, igual que en barra.slint.
+fn icono_barra() -> f32 {
+    match ALTO.load(Relaxed) {
+        ..36 => ICONO_BARRA,
+        36..44 => 22.0,
+        _ => 26.0,
+    }
+}
+
+/// Cuanto crece el icono de Inicio en las barras mas altas.
+fn crece() -> f32 {
+    icono_barra() / ICONO_BARRA
+}
+
+fn alto_elegido() -> i32 {
+    [0, 32, 40, 48][OPCIONES.lock().unwrap().tamano as usize]
+}
+const ICONO_MENU: f32 = 40.0;
 
 fn en_pixeles(lado: f32) -> i32 {
     (lado * sistema::escala()).round() as i32
@@ -348,15 +385,12 @@ fn aplicar_apps(u: &Ui, barra: &Barra) {
         .iter()
         .map(|a| AppBarra { icono: pintar(&a.icono), titulo: a.titulo.as_str().into(), abierta: !a.ventanas.is_empty(), activa: a.activa, aviso: a.aviso })
         .collect();
-    barra.set_apps(modelo(filas));
+    barra.set_apps(actualizar(barra.get_apps(), filas));
 }
 
 fn aplicar_menu(u: &mut Ui, texto: &str) {
     if texto.trim().is_empty() && !u.menu.get_todas() {
         u.visibles = u.ancladas.iter().filter_map(|a| u.programas.iter().position(|p| p.id == *a)).collect();
-        u.menu.set_fijas(u.visibles.len() as i32);
-        let usadas = mas_usadas(&u.programas, &u.uso, &u.visibles);
-        u.visibles.extend(usadas);
     } else {
         u.visibles = filtrar(u.programas.iter().map(|p| p.nombre.as_str()), texto);
     }
@@ -366,35 +400,6 @@ fn aplicar_menu(u: &mut Ui, texto: &str) {
         .map(|&i| AppMenu { icono: pintar(&u.programas[i].icono), nombre: u.programas[i].nombre.as_str().into(), abierta: app_abierta(&u.apps, &u.programas[i]).is_some() })
         .collect();
     u.menu.set_apps(modelo(filas));
-}
-
-/// Una fila con los programas mas usados que no estan anclados.
-fn mas_usadas(programas: &[Programa], uso: &HashMap<String, u32>, fuera: &[usize]) -> Vec<usize> {
-    let mut v: Vec<_> = (0..programas.len()).filter(|i| !fuera.contains(i)).filter_map(|i| uso.get(&programas[i].id).map(|n| (*n, i))).collect();
-    v.sort_by_key(|(n, i)| (std::cmp::Reverse(*n), *i));
-    v.into_iter().take(6).map(|(_, i)| i).collect()
-}
-
-/// Suma un uso cuando se pasa a otra app. Se guarda en esta PC, solo el programa y la cantidad.
-fn contar_uso(u: &mut Ui, anterior: Option<String>) {
-    let Some(a) = u.apps.iter().find(|a| a.activa) else { return };
-    if anterior == Some(a.clave()) {
-        return;
-    }
-    let Some(p) = u.programas.iter().find(|p| app_abierta(std::slice::from_ref(a), p).is_some()) else { return };
-    *u.uso.entry(p.id.clone()).or_default() += 1;
-    if u.uso_guardado.elapsed() > Duration::from_secs(30) {
-        u.uso_guardado = Instant::now();
-        guardar_uso(&u.uso);
-    }
-}
-
-fn guardar_uso(uso: &HashMap<String, u32>) {
-    config::guardar("uso.txt", &uso.iter().map(|(id, n)| format!("{n}\t{id}")).collect::<Vec<_>>());
-}
-
-fn leer_uso(lineas: &[String]) -> HashMap<String, u32> {
-    lineas.iter().filter_map(|l| l.split_once('\t')).filter_map(|(n, id)| Some((id.to_string(), n.parse().ok()?))).collect()
 }
 
 fn marcar_abierto(u: &Ui, cual: Option<(Emergente, Monitor)>) {
@@ -509,7 +514,7 @@ fn alternar(cual: Emergente, m: Monitor) {
                 u.menu.set_busqueda("".into());
                 aplicar_menu(u, "");
             });
-            desplegar(cual, m, Lugar::Izquierda, 640);
+            desplegar(cual, m, Lugar::Izquierda, 480);
             thread::spawn(cargar_programas);
         }
         Emergente::Ajustes => {
@@ -535,6 +540,7 @@ fn alternar(cual: Emergente, m: Monitor) {
             ver_iconos();
         }
         Emergente::Bandeja => {
+            con_ui(|u| u.bandeja.set_eligiendo(false));
             leer_bandeja();
             desplegar(cual, m, Lugar::Sobre(sistema::cursor().x), 244);
             thread::spawn(buscar_en_bandeja);
@@ -569,12 +575,12 @@ fn al_gesto(g: Gesto) {
             Gesto::App(i) => usar_app(i),
             Gesto::Volumen(d) => {
                 subir_volumen(d);
-                mostrar_indicador(m);
+                mostrar_indicador(m, -1);
             }
             Gesto::Silencio => {
                 _ = sistema::alternar_silencio();
                 mostrar_volumen();
-                mostrar_indicador(m);
+                mostrar_indicador(m, -1);
             }
         }
     });
@@ -719,6 +725,10 @@ fn cerrar_vista() {
 
 fn mostrar_vista(i: i32, m: Monitor) {
     let x = sistema::cursor().x;
+    let sin_ventanas = |u: &mut Ui| u.encima == Some(i) && u.apps.get(i as usize).is_none_or(|a| a.ventanas.is_empty());
+    if con_ui(sin_ventanas) == Some(true) {
+        return cerrar_vista();
+    }
     let lugar = con_ui(|u| {
         if u.encima != Some(i) || u.abierto.is_some() || u.eligiendo.is_some() {
             return None;
@@ -735,6 +745,7 @@ fn mostrar_vista(i: i32, m: Monitor) {
         let r = RECT { left, top: bottom - alto, right: left + ancho, bottom };
         let filas: Vec<_> = ids.iter().map(|id| (*id, sistema::titulo(*id))).collect();
         llenar(&u.vista, &u.apps, &filas);
+        u.miniaturas.clear();
         u.previa = Some((ids, r));
         Some((mostrar(u.vista.window(), r)?, r, k))
     });
@@ -745,20 +756,16 @@ fn mostrar_vista(i: i32, m: Monitor) {
 }
 
 fn sobre_app(i: i32, dentro: bool, m: Monitor) {
-    let visible = con_ui(|u| {
+    con_ui(|u| {
         if dentro {
             u.encima = Some(i);
         } else if u.encima == Some(i) {
             u.encima = None;
         }
-        u.previa.is_some()
     });
     if dentro {
-        if visible == Some(true) {
-            cerrar_vista();
-        }
-        let espera = if visible == Some(true) { 60 } else { 400 };
-        Timer::single_shot(Duration::from_millis(espera), move || mostrar_vista(i, m));
+        // Al instante. De una app a otra la ventana se mueve, sin cerrarse. Va aparte: Slint todavia esta avisando del mouse.
+        Timer::single_shot(Duration::ZERO, move || mostrar_vista(i, m));
     }
 }
 
@@ -804,6 +811,10 @@ fn abrir_contexto(i: i32, m: Monitor) {
         let a = u.apps.get(i as usize)?.clone();
         let anclar = if a.nombre.is_some() { (Orden::Quitar, "Quitar de la barra") } else { (Orden::Anclar, "Anclar a la barra") };
         let mut v = vec![(Orden::Abrir, if a.ventanas.is_empty() { "Abrir" } else { "Abrir otra ventana" }), anclar];
+        // Tambien sin ventanas: hay apps que siguen abiertas entre los iconos ocultos.
+        if sistema::se_puede_finalizar(&a.ventanas, &a.exe, mismo_exe) {
+            v.push((Orden::Finalizar, "Finalizar tarea"));
+        }
         match a.ventanas.len() {
             0 => {}
             1 => v.push((Orden::Cerrar, "Cerrar ventana")),
@@ -831,6 +842,7 @@ fn ejecutar_orden(i: i32) {
     };
     match orden {
         Orden::Abrir => sistema::abrir(&destino),
+        Orden::Finalizar => sistema::finalizar(&a.ventanas, &a.exe, mismo_exe),
         Orden::Cerrar => a.ventanas.iter().for_each(|v| sistema::cerrar_ventana(*v)),
         Orden::Anclar | Orden::Quitar => {
             let mut fijas = FIJAS.lock().unwrap();
@@ -891,6 +903,22 @@ fn subir_volumen(d: i32) {
     mostrar_volumen();
 }
 
+/// La rueda sobre la cancion cambia solo el volumen de la app que suena.
+fn subir_musica(d: i32, m: Monitor) {
+    let Some((origen, _)) = con_ui(|u| u.suena.clone()) else { return };
+    // Sin saber de que app es, coincidirian todas.
+    if origen.is_empty() {
+        return;
+    }
+    let ventanas = sistema::ventanas();
+    let suyo = |exe: &str| es_de(&Ventana { exe: exe.into(), ..Default::default() }, &origen) || ventanas.iter().any(|v| v.aumid == origen && v.exe == exe);
+    let suyos: Vec<_> = sistema::sonidos().into_iter().filter(|(exe, _)| suyo(exe)).collect();
+    let Some((_, v)) = suyos.first() else { return };
+    let v = (v + d).clamp(0, 100);
+    suyos.iter().for_each(|(exe, _)| sistema::fijar_sonido(exe, v));
+    mostrar_indicador(m, v);
+}
+
 /// Actualiza el volumen por app en ajustes rapidos. Hasta 6, las que tienen sonido ahora.
 fn leer_sonidos() -> Vec<String> {
     let mut s = sistema::sonidos();
@@ -927,9 +955,11 @@ fn nombre_de_app(programas: &[Programa], exe: &str) -> String {
     p.map_or_else(|| sistema::nombre_de_exe(exe), |p| p.nombre.clone())
 }
 
-fn mostrar_indicador(m: Monitor) {
+/// `musica`: volumen de la app que suena, o -1 para el general.
+fn mostrar_indicador(m: Monitor, musica: i32) {
     let datos = con_ui(|u| {
         u.indicador_vez += 1;
+        u.indicador.set_musica(musica);
         let k = u.escala(m);
         let (ancho, alto) = ((240.0 * k) as i32, (52.0 * k) as i32);
         let left = (m.total.left + m.total.right - ancho) / 2;
@@ -1089,20 +1119,47 @@ fn usar_acceso(id: &str) {
 fn leer_bandeja() {
     let v = bandeja::iconos();
     con_ui(|u| {
-        let filas = v.iter().map(|r| AppMenu { icono: pintar(&r.icono), nombre: r.nombre.lines().next().unwrap_or_default().into(), abierta: false });
-        u.bandeja.set_iconos(modelo(filas.collect()));
-        u.en_bandeja = v;
+        let fijo = |r: &bandeja::Registro| u.fijos.contains(&r.app);
+        let fila = |r: &bandeja::Registro| AppMenu { icono: pintar(&r.icono), nombre: r.nombre.lines().next().unwrap_or_default().into(), abierta: fijo(r) };
+        let a_la_vista: Vec<_> = v.iter().filter(|r| fijo(r)).cloned().collect();
+        // Al elegir se ven todos; si no, solo los que no estan ya en la barra.
+        let resto: Vec<_> = v.iter().filter(|r| u.bandeja.get_eligiendo() || !fijo(r)).cloned().collect();
+        for (_, b) in &u.barras {
+            b.set_fijos(actualizar(b.get_fijos(), a_la_vista.iter().map(fila).collect()));
+        }
+        u.bandeja.set_iconos(actualizar(u.bandeja.get_iconos(), resto.iter().map(fila).collect()));
+        (u.en_barra, u.en_bandeja) = (a_la_vista, resto);
     });
 }
 
-/// Llega desde el hilo de la bandeja: solo importa con el panel abierto.
+/// Deja un icono en la barra, o lo devuelve al panel.
+fn alternar_fijo(i: i32) {
+    let lista = con_ui(|u| {
+        let app = u.en_bandeja.get(i as usize)?.app.clone();
+        match u.fijos.iter().position(|f| *f == app) {
+            Some(p) => _ = u.fijos.remove(p),
+            None if !app.is_empty() => u.fijos.push(app),
+            None => {}
+        }
+        Some(u.fijos.clone())
+    });
+    if let Some(Some(l)) = lista {
+        config::guardar("bandeja.txt", &l);
+        leer_bandeja();
+    }
+}
+
+/// Llega desde el hilo de la bandeja.
 fn cambio_bandeja() {
     static PEDIDO: AtomicBool = AtomicBool::new(false);
     if !PEDIDO.swap(true, Relaxed) {
         en_ui(|| {
             PEDIDO.store(false, Relaxed);
-            if con_ui(|u| u.abierto.is_some_and(|a| a.cual == Emergente::Bandeja)) == Some(true) {
+            let abierto = con_ui(|u| u.abierto.is_some_and(|a| a.cual == Emergente::Bandeja)) == Some(true);
+            if abierto || con_ui(|u| !u.fijos.is_empty()) == Some(true) {
                 leer_bandeja();
+            }
+            if abierto {
                 ajustar_alto();
             }
         });
@@ -1134,7 +1191,7 @@ fn agregar_imagen() {
         let r = std::fs::read(&ruta).map_err(|_| "No se pudo leer el archivo".to_string()).and_then(|d| {
             // En 26 pixeles una foto entera no se entiende: arranca con el cuadrado del centro.
             let nuevo = Recorte { forma: 1, ..Recorte::COMPLETA };
-            cuadros_inicio(&d, nuevo)?;
+            cuadros_inicio(&d, nuevo, 1.0)?;
             let nombre = std::path::Path::new(&ruta).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let id = Galeria::nueva().and_then(|g| g.agregar(&d, &nombre, nuevo).ok()).ok_or("No se pudo guardar la imagen")?;
             galeria::elegir(&id);
@@ -1165,8 +1222,9 @@ fn agregar_imagen() {
     });
 }
 
-fn cuadros_inicio(datos: &[u8], r: Recorte) -> Result<Vec<(Icono, Duration)>, String> {
-    imagen::abrir(datos, en_pixeles(40.0) as u32, en_pixeles(26.0) as u32, r)
+/// `k` agranda sobre la medida de la barra chica, que es tambien la de las miniaturas.
+fn cuadros_inicio(datos: &[u8], r: Recorte, k: f32) -> Result<Vec<(Icono, Duration)>, String> {
+    imagen::abrir(datos, en_pixeles(40.0 * k) as u32, en_pixeles(26.0 * k) as u32, r)
 }
 
 fn poner_recorte(r: Recorte) {
@@ -1222,8 +1280,8 @@ fn recortar() {
         thread::spawn(move || {
             let Some(g) = Galeria::nueva() else { return };
             _ = g.guardar(&p);
-            if let Some(Ok(c)) = g.leer(&p.id).map(|d| cuadros_inicio(&d, r)) {
-                let t = imagen::a_tira(&c);
+            if let Some((Ok(chicos), Ok(c))) = g.leer(&p.id).map(|d| (cuadros_inicio(&d, r, 1.0), cuadros_inicio(&d, r, crece()))) {
+                let t = imagen::a_tira(&chicos);
                 en_ui(move || {
                     if vigente() {
                         con_ui(|u| poner_miniatura(u, &p, t));
@@ -1244,12 +1302,12 @@ fn leer_elegido() -> (Vec<Propia>, usize, usize, Cuadros) {
     let propias = g.as_ref().map(Galeria::lista).unwrap_or_default();
     let borradas = g.as_ref().map_or(0, Galeria::borradas);
     let propia = propias.iter().position(|p| p.id == elegido).and_then(|k| {
-        let c = cuadros_inicio(&g?.leer(&elegido)?, propias[k].recorte).ok()?;
+        let c = cuadros_inicio(&g?.leer(&elegido)?, propias[k].recorte, crece()).ok()?;
         Some((dibujos::TODOS.len() + k, c))
     });
     let (i, c) = propia.unwrap_or_else(|| {
         let i = dibujos::cual(&elegido).unwrap_or(0);
-        (i, dibujos::cuadros(i, sistema::escala()))
+        (i, dibujos::cuadros(i, sistema::escala() * crece()))
     });
     (propias, borradas, i, c)
 }
@@ -1313,7 +1371,7 @@ fn ver_iconos() {
     thread::spawn(move || {
         let Some(g) = Galeria::nueva() else { return };
         for p in faltan {
-            if let Some(Ok(c)) = g.leer(&p.id).map(|d| cuadros_inicio(&d, p.recorte)) {
+            if let Some(Ok(c)) = g.leer(&p.id).map(|d| cuadros_inicio(&d, p.recorte, 1.0)) {
                 let t = imagen::a_tira(&c);
                 en_ui(move || {
                     con_ui(|u| {
@@ -1471,6 +1529,8 @@ fn aplicar_opciones() {
     let o = *OPCIONES.lock().unwrap();
     let inicio = sistema::inicia_con_windows();
     let oscuro = if o.tema == 0 { sistema::tema_oscuro() } else { o.tema == 1 };
+    let am_pm = || sistema::hora_y_fecha(0, true, false).0.contains(char::is_alphabetic);
+    let reloj = if o.reloj > 0 { o.reloj } else if am_pm() { 12 } else { 24 };
     con_ui(|u| {
         macro_rules! tema {
             ($($v:expr),*) => {$(
@@ -1484,6 +1544,8 @@ fn aplicar_opciones() {
             b.set_ver_equipo(o.equipo);
             b.set_ver_gpu(o.gpu);
             b.set_ver_internet(o.internet);
+            b.set_girar(o.girar);
+            b.set_deslizar(o.deslizar);
             if !o.musica {
                 b.set_cancion("".into());
             }
@@ -1494,7 +1556,20 @@ fn aplicar_opciones() {
         u.opciones.set_gpu(o.gpu);
         u.opciones.set_internet(o.internet);
         u.opciones.set_musica(o.musica);
+        u.opciones.set_girar(o.girar);
+        u.opciones.set_deslizar(o.deslizar);
         u.opciones.set_inicio(inicio);
+        // Sin elegir nada todavia, se marca el tamaño que esta puesto.
+        let talla = |alto| match alto {
+            ..36 => 1,
+            36..44 => 2,
+            _ => 3,
+        };
+        u.opciones.set_tamano(talla(ALTO.load(Relaxed)));
+        u.opciones.set_minimo(talla(sistema::alto_de_windows()));
+        u.opciones.set_reloj(reloj);
+        u.opciones.set_segundos(o.segundos);
+        u.opciones.set_dia(o.dia);
     });
 }
 
@@ -1509,7 +1584,14 @@ fn cambiar_opcion(cual: &str, v: i32) {
         *o = config::Opciones::de_lineas(&l);
         config::guardar("opciones.txt", &o.a_lineas());
     }
+    if cual == "tamano" {
+        revisar();
+    }
     aplicar_opciones();
+    if cual == "musica" {
+        // Aparecen o se van sus dos opciones.
+        ajustar_alto();
+    }
 }
 
 // ---------- menu ----------
@@ -1629,9 +1711,18 @@ fn crear_barra(m: Monitor) -> Result<Barra, slint::PlatformError> {
     b.on_contexto(move |i| abrir_contexto(i, m));
     b.on_sobre(move |i, dentro| sobre_app(i, dentro, m));
     b.on_mover(mover_app);
-    b.on_tareas(|| sistema::abrir("taskmgr.exe"));
+    b.on_tareas(|| sistema::abrir_rendimiento());
     b.on_privacidad(|p| sistema::abrir(&p));
-    b.on_cambiar_volumen(|d| subir_volumen(d * 2));
+    b.on_cambiar_volumen(move |d| {
+        subir_volumen(d * 2);
+        mostrar_indicador(m, -1);
+    });
+    b.on_volumen_musica(move |d| subir_musica(d * 2, m));
+    b.on_anterior(|| orden_musica(sistema::musica_anterior));
+    let fijo = |i: i32| con_ui(|u| u.en_barra.get(i as usize).cloned()).flatten();
+    b.on_fijo_clic(move |i| _ = fijo(i).map(|r| bandeja::clic(&r, false)));
+    b.on_fijo_derecho(move |i| _ = fijo(i).map(|r| bandeja::clic(&r, true)));
+    b.on_fijo_doble(move |i| _ = fijo(i).map(|r| bandeja::doble_clic(&r)));
     b.on_pausa(|| orden_musica(sistema::musica_pausa));
     b.on_siguiente(|| orden_musica(sistema::musica_siguiente));
     b.on_musica(move || alternar(Emergente::Musica, m));
@@ -1653,20 +1744,34 @@ fn crear_barra(m: Monitor) -> Result<Barra, slint::PlatformError> {
 
 /// Mantiene las barras en su lugar, la original oculta y el menu cerrado si pierde el foco.
 fn revisar() {
-    let monitores = sistema::monitores();
+    let elegido = alto_elegido();
+    let monitores = sistema::monitores(elegido);
+    reservar_lugar(elegido, &monitores);
     let cambio = con_ui(|u| !monitores.is_empty() && !u.barras.iter().map(|(m, _)| m).eq(monitores.iter())) == Some(true);
     if cambio {
+        let m = monitores[0].barra;
+        ALTO.store(((m.bottom - m.top) as f32 / sistema::escala()).round() as i32, Relaxed);
         let nuevas: Vec<_> = monitores.iter().filter_map(|m| Some((*m, crear_barra(*m).ok()?))).collect();
         let viejas = con_ui(|u| {
             for (_, b) in &nuevas {
                 aplicar_apps(u, b);
                 b.set_es_sello(u.opciones.get_dibujo() == 0);
                 b.set_imagen_inicio(u.inicio.first().map(|(i, _)| i.clone()).unwrap_or_default());
+                if let Some((_, a)) = u.barras.first() {
+                    heredar(a, b);
+                }
             }
             std::mem::replace(&mut u.barras, nuevas)
         });
+        let habia = viejas.as_ref().is_some_and(|v| !v.is_empty());
         for (_, b) in viejas.into_iter().flatten() {
             _ = b.hide();
+        }
+        if habia {
+            cargar_inicio();
+            leer_bandeja();
+            aplicar_opciones();
+            seguir_barra();
         }
     }
 
@@ -1717,6 +1822,60 @@ fn revisar() {
     }
 }
 
+/// Una barra recien hecha arranca con lo que mostraba la anterior, sin esperar la proxima lectura.
+fn heredar(a: &Barra, b: &Barra) {
+    macro_rules! copiar {
+        ($($pon:ident $lee:ident),*) => {$( b.$pon(a.$lee()); )*};
+    }
+    copiar!(
+        set_hora get_hora, set_fecha get_fecha, set_cpu get_cpu, set_ram get_ram, set_gpu get_gpu, set_baja get_baja, set_sube get_sube,
+        set_volumen get_volumen, set_silencio get_silencio, set_red_icono get_red_icono, set_red_nombre get_red_nombre, set_bateria get_bateria,
+        set_cancion get_cancion, set_sonando get_sonando, set_avance get_avance, set_disco get_disco,
+        set_microfono get_microfono, set_camara get_camara, set_ubicacion get_ubicacion
+    );
+}
+
+/// El panel abierto se apoya en la barra: si ella cambia de alto, se mueve con ella y conserva el foco.
+fn seguir_barra() {
+    let datos = con_ui(|u| {
+        let a = u.abierto?;
+        let m = u.barras.iter().map(|(m, _)| *m).find(|m| m.total.left <= a.lugar.left && a.lugar.right <= m.total.right)?;
+        let bottom = m.barra.top - (12.0 * u.escala(m)).round() as i32;
+        let r = RECT { top: (a.lugar.top + bottom - a.lugar.bottom).max(m.total.top), bottom, ..a.lugar };
+        u.abierto = Some(Abierto { lugar: r, desde: Instant::now(), ..a });
+        Some((ventana_id(u.ventana(a.cual))?, r))
+    });
+    if let Some(Some((id, r))) = datos {
+        sistema::acomodar(id, r, true, true);
+        sistema::traer(id);
+    }
+}
+
+/// Con un alto elegido, las ventanas maximizadas tienen que terminar justo arriba de la barra.
+/// En un hilo: le avisa a todas las ventanas y alguna puede estar trabada.
+fn reservar_lugar(elegido: i32, monitores: &[Monitor]) {
+    /// Que se pidio, cuantas veces y cuando.
+    static PEDIDO: Mutex<Option<(Vec<Monitor>, u32, Instant)>> = Mutex::new(None);
+    if elegido == 0 || !sistema::falta_reservar(monitores) {
+        return;
+    }
+    let mut p = PEDIDO.lock().unwrap();
+    let veces = match &*p {
+        // Windows tarda un momento. Si no lo acepta no se insiste sin fin: moveria las ventanas cada vez.
+        Some((m, n, cuando)) if m == monitores => {
+            let espera = if *n < 5 { 3 } else { 60 };
+            if cuando.elapsed() < Duration::from_secs(espera) {
+                return;
+            }
+            n + 1
+        }
+        _ => 1,
+    };
+    let m = monitores.to_vec();
+    *p = Some((m.clone(), veces, Instant::now()));
+    thread::spawn(move || sistema::reservar(&m));
+}
+
 fn velocidad(bytes: u64) -> String {
     let k = bytes as f64 / 1024.0;
     if k < 1000.0 { format!("{k:.0} KB/s") } else { format!("{:.1} MB/s", k / 1024.0) }
@@ -1728,6 +1887,7 @@ fn vigilar_apps() {
     // Aca y no en main: leer los accesos directos necesita COM iniciado.
     *FIJAS.lock().unwrap() = config::fijas();
     let mut iconos: HashMap<Vec<String>, Option<Icono>> = HashMap::new();
+    let mut lado = 0;
     let mut cpu = sistema::Cpu::default();
     cpu.medir();
     let mut gpu = None;
@@ -1739,7 +1899,8 @@ fn vigilar_apps() {
         if PAUSA.load(Relaxed) {
             continue;
         }
-        let hora = sistema::hora_y_fecha();
+        let o = *OPCIONES.lock().unwrap();
+        let hora = sistema::hora_y_fecha(o.reloj, o.segundos, o.dia);
         if hora != reloj {
             reloj = hora.clone();
             en_ui(move || {
@@ -1755,6 +1916,12 @@ fn vigilar_apps() {
         let fijas = FIJAS.lock().unwrap().clone();
         let mut apps = agrupar(&fijas, sistema::ventanas(), activa, &sistema::con_atencion(activa));
         ordenar(&mut apps, &ORDEN.lock().unwrap());
+        let nuevo = en_pixeles(icono_barra());
+        if nuevo != lado {
+            lado = nuevo;
+            iconos.clear();
+            anterior = Vec::new();
+        }
         let firma: Vec<_> = apps.iter().map(|a| (a.clave(), a.titulo.clone(), a.ventanas.clone(), a.activa, a.aviso, a.nombre.is_some())).collect();
         if firma != anterior {
             anterior = firma;
@@ -1762,15 +1929,13 @@ fn vigilar_apps() {
                 // Al iniciar sesion el escritorio puede no estar listo: el que falto se vuelve a pedir.
                 let i = iconos.entry(a.iconos.clone()).or_default();
                 if i.is_none() {
-                    *i = a.iconos.iter().find_map(|r| sistema::icono(r, en_pixeles(ICONO_BARRA)));
+                    *i = a.iconos.iter().find_map(|r| sistema::icono(r, lado));
                 }
                 a.icono = i.clone();
             }
             en_ui(move || {
                 con_ui(|u| {
-                    let antes = u.apps.iter().find(|a| a.activa).map(App::clave);
                     u.apps = apps;
-                    contar_uso(u, antes);
                     for (_, b) in &u.barras {
                         aplicar_apps(u, b);
                     }
@@ -1780,7 +1945,6 @@ fn vigilar_apps() {
         if vuelta % 8 != 0 {
             continue;
         }
-        let o = *OPCIONES.lock().unwrap();
         // Se mide siempre, porque no cuesta nada: asi al activarlo no aparece un 0% falso.
         let (c, r) = (cpu.medir(), sistema::ram());
         let g = match &gpu {
@@ -1820,6 +1984,10 @@ fn vigilar_apps() {
             });
             aplicar_opciones();
             mostrar_volumen();
+            // Un programa que se cae no avisa que se va su icono.
+            if con_ui(|u| !u.fijos.is_empty()) == Some(true) {
+                leer_bandeja();
+            }
             if con_ui(|u| u.abierto.is_some_and(|a| a.cual == Emergente::Ajustes)) == Some(true) {
                 leer_sonidos();
             }
@@ -1833,7 +2001,7 @@ fn leer_musica_ya() {
     }
 }
 
-fn orden_musica(f: fn() -> windows::core::Result<bool>) {
+fn orden_musica(f: impl FnOnce() -> windows::core::Result<bool> + Send + 'static) {
     thread::spawn(move || {
         _ = f();
         // El reproductor tarda un momento en informar la cancion nueva.
@@ -1841,6 +2009,9 @@ fn orden_musica(f: fn() -> windows::core::Result<bool>) {
         leer_musica_ya();
     });
 }
+
+/// Cuadros de una vuelta de la tapa, igual que en barra.slint.
+const CUADROS_DISCO: u32 = 48;
 
 fn minutos(s: f64) -> String {
     format!("{}:{:02}", s as u64 / 60, s as u64 % 60)
@@ -1851,33 +2022,43 @@ fn vigilar_musica() {
     _ = HILO_MUSICA.set(thread::current());
     // De que cancion es la tapa que se muestra.
     let mut tapa_de = None;
+    let mut lado_disco = 0;
     loop {
         let panel = VE_MUSICA.load(Relaxed);
         let en_barra = OPCIONES.lock().unwrap().musica;
         if !PAUSA.load(Relaxed) && (en_barra || panel) {
             let c = sistema::musica().unwrap_or_default();
             let esta = (c.titulo.clone(), c.artista.clone());
-            let tapa = (panel && tapa_de.as_ref() != Some(&esta)).then(|| {
+            let lado = en_pixeles(icono_barra() + 4.0);
+            let tapa = (tapa_de.as_ref() != Some(&esta) || lado != lado_disco).then(|| {
                 let t = sistema::tapa().ok().and_then(|d| imagen::primera(&d, en_pixeles(96.0) as u32));
                 // Sin tapa se vuelve a probar: suele llegar despues que el titulo.
                 tapa_de = t.is_some().then_some(esta);
-                t
+                lado_disco = lado;
+                let disco = t.as_ref().map(|t| imagen::disco(t, lado as u32, CUADROS_DISCO));
+                (t, disco)
             });
             en_ui(move || {
                 con_ui(|u| {
                     let texto = if c.artista.is_empty() { c.titulo.clone() } else { format!("{} · {}", c.titulo, c.artista) };
+                    let avance = if c.dura > 0.0 { (c.va / c.dura).clamp(0.0, 1.0) as f32 } else { 0.0 };
                     for (_, b) in &u.barras {
                         b.set_cancion(if en_barra { texto.as_str().into() } else { "".into() });
                         b.set_sonando(c.sonando);
+                        b.set_avance(avance);
+                        if let Some((_, d)) = &tapa {
+                            b.set_disco(pintar(d));
+                        }
                     }
                     u.suena = (c.origen.clone(), c.titulo.clone());
                     u.musica.set_titulo(c.titulo.as_str().into());
                     u.musica.set_artista(c.artista.as_str().into());
                     u.musica.set_sonando(c.sonando);
-                    u.musica.set_avance(if c.dura > 0.0 { (c.va / c.dura) as f32 } else { 0.0 });
-                    u.musica.set_va(minutos(c.va).into());
+                    u.musica.set_avance(avance);
+                    u.musica.set_segundos(c.dura as f32);
+                    u.musica.set_movible(c.movible);
                     u.musica.set_dura(if c.dura > 0.0 { minutos(c.dura).into() } else { "".into() });
-                    if let Some(t) = tapa {
+                    if let Some((t, _)) = tapa {
                         u.musica.set_tapa(pintar(&t));
                     }
                 });
@@ -2033,6 +2214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     opciones.on_cerrar(cerrar_emergente);
     opciones.on_cambiar(|c, v| cambiar_opcion(&c, v));
     opciones.set_version(env!("CARGO_PKG_VERSION").into());
+    opciones.on_descargas(|| abrir_y_cerrar(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest")));
     opciones.on_elegir_dibujo(elegir_dibujo);
     opciones.on_agregar_imagen(agregar_imagen);
     opciones.on_borrar_imagen(borrar_imagen);
@@ -2045,6 +2227,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     en_panel.on_clic(|i| clic_bandeja(i, |r| bandeja::clic(r, false), bandeja::espera_doble()));
     en_panel.on_clic_derecho(|i| clic_bandeja(i, |r| bandeja::clic(r, true), Duration::from_millis(150)));
     en_panel.on_doble_clic(|i| clic_bandeja(i, bandeja::doble_clic, Duration::from_millis(150)));
+    en_panel.on_elegir(alternar_fijo);
+    en_panel.on_cambio_eleccion(|| {
+        leer_bandeja();
+        ajustar_alto();
+    });
     en_panel.on_ver_original(|| {
         cerrar_emergente();
         con_ui(|u| u.original_hasta = Some(Instant::now() + Duration::from_secs(8)));
@@ -2055,6 +2242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     musica.on_anterior(|| orden_musica(sistema::musica_anterior));
     musica.on_pausa(|| orden_musica(sistema::musica_pausa));
     musica.on_siguiente(|| orden_musica(sistema::musica_siguiente));
+    musica.on_ir(|s| orden_musica(move || sistema::musica_ir(s as f64)));
     let selector = Selector::new()?;
     selector.on_elegir(|i| {
         con_ui(|u| {
@@ -2095,12 +2283,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         miniaturas_propias: HashMap::new(),
         suena: Default::default(),
         en_bandeja: Vec::new(),
+        en_barra: Vec::new(),
+        fijos: config::leer("bandeja.txt").unwrap_or_default(),
         puestos: accesos_guardados(config::leer("accesos.txt")),
         salidas: Vec::new(),
         inicio: Vec::new(),
         inicio_vez: 0,
-        uso: config::leer("uso.txt").map_or_else(|| sistema::uso_de_windows().into_iter().collect(), |l| leer_uso(&l)),
-        uso_guardado: Instant::now(),
         indicador: Indicador::new()?,
         abierto: None,
         selector,
@@ -2149,7 +2337,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Las ventanas ya estan creadas: el pedido de winit ya se hizo.
     sistema::soltar_entrada_cruda();
     slint::run_event_loop_until_quit()?;
-    con_ui(|u| guardar_uso(&u.uso));
+    sistema::soltar_reservas();
     sistema::mostrar_original(true);
     Ok(())
 }
@@ -2171,15 +2359,12 @@ mod tests {
     }
 
     #[test]
-    fn accesos_y_uso_soportan_archivos_raros() {
+    fn accesos_soportan_archivos_raros() {
         let l = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(accesos_guardados(None).len(), 6);
         assert_eq!(accesos_guardados(Some(l(&["red", "red", "inventado", "config"]))), ["red", "config"]);
         assert_eq!(accesos_guardados(Some(ACCESOS.iter().map(|a| a.0.into()).collect())).len(), MAXIMO_ACCESOS);
         assert_eq!(sin_poner(&l(&["red"])).len(), ACCESOS.len() - 1);
-        let uso = leer_uso(&l(&["3\ta", "roto", "x\tb", "9\tc", "5\td"]));
-        let p = ["a", "b", "c", "d"].map(|id| Programa { nombre: id.into(), id: id.into(), icono: None });
-        assert_eq!(mas_usadas(&p, &uso, &[2]), [3, 0]);
     }
 
     #[test]
@@ -2243,6 +2428,22 @@ mod tests {
         mover(&mut v, "x", "b");
         assert_eq!(v, ["d", "b", "c", "a"]);
         assert_eq!((minutos(187.9), minutos(5.0)), ("3:07".into(), "0:05".into()));
+    }
+
+    #[test]
+    fn actualizar_conserva_las_filas() {
+        let m = actualizar(ModelRc::default(), vec![1, 2, 3]);
+        let mismo = actualizar(m.clone(), vec![1, 9]);
+        assert!(m == mismo && m.iter().eq([1, 9]));
+        assert!(actualizar(mismo, vec![1, 9, 4]) == m && m.iter().eq([1, 9, 4]));
+    }
+
+    #[test]
+    fn reloj_a_gusto() {
+        let h = |r, s, d| sistema::hora_y_fecha(r, s, d);
+        assert_eq!((h(24, true, false).0.len(), h(24, false, false).0.len()), (8, 5));
+        assert!(h(12, false, false).0.len() > 5 && h(0, false, false).0.len() < h(0, true, false).0.len());
+        assert!(h(24, true, true).1.ends_with(&h(24, true, false).1) && h(24, true, true).1.len() > h(24, true, false).1.len());
     }
 
     #[test]
@@ -2320,7 +2521,7 @@ mod tests {
         println!("{} programas, sin icono: {sin:?}", programas.len());
         println!("red {:?} bateria {} musica {:?} volumen {:?}", sistema::red().0, sistema::bateria(), sistema::musica(), sistema::volumen());
         let inicial = ancladas_iniciales(&programas, &sistema::ancladas());
-        let (hora, fecha) = if demo { ("18:30".into(), "25/12/2026".into()) } else { sistema::hora_y_fecha() };
+        let (hora, fecha) = if demo { ("18:30".into(), "25/12/2026".into()) } else { sistema::hora_y_fecha(0, true, false) };
         for oscuro in [true, false] {
             let n = if oscuro { "oscuro" } else { "claro" };
             let b = Barra::new().unwrap();
@@ -2343,7 +2544,18 @@ mod tests {
             (b.set_hora(hora.as_str().into()), b.set_fecha(fecha.as_str().into()));
             b.set_es_sello(true);
             b.set_imagen_inicio(pintar(&Some(dibujos::cuadros(0, 1.0).remove(0).0)));
-            foto(b.window(), &format!("barra-{n}"), 1366, 32);
+            let tapa = image::RgbaImage::from_fn(96, 96, |x, y| image::Rgba(if (x / 24 + y / 24) % 2 == 0 { [230, 57, 70, 255] } else { [243, 237, 226, 255] }));
+            let tapa = Icono::clone_from_slice(tapa.as_raw(), 96, 96);
+            b.set_avance(0.4);
+            if !demo {
+                b.set_fijos(modelo(apps.iter().take(2).map(|x| AppMenu { icono: pintar(&x.icono), nombre: "App".into(), abierta: true }).collect()));
+            }
+            for (alto, lado) in [(48, 30), (40, 26), (32, 22)] {
+                ALTO.store(alto, Relaxed);
+                b.set_disco(pintar(&Some(imagen::disco(&tapa, lado * doble, CUADROS_DISCO))));
+                b.set_sonando(alto != 40);
+                foto(b.window(), &if alto == 32 { format!("barra-{n}") } else { format!("barra-{alto}-{n}") }, 1366, alto as u32);
+            }
             if oscuro && !demo {
                 let correr = |ms: u64| {
                     let t = Instant::now();
@@ -2372,9 +2584,62 @@ mod tests {
                 let inicio = trozo("nombre-0", 400, 150);
                 correr(4500);
                 let corrido = trozo("nombre-1", 400, 150);
+                b.set_deslizar(false);
+                correr(50);
+                assert!(trozo("nombre-3", 420, 130) == trozo("nombre-4", 420, 130));
+                b.set_girar(false);
+                correr(50);
+                let quieta = trozo("tapa-0", 350, 50);
+                let nombre = trozo("nombre-5", 400, 150);
+                correr(3500);
+                assert!(quieta == trozo("tapa-1", 350, 50) && nombre == trozo("nombre-6", 400, 150));
+                (b.set_deslizar(true), b.set_girar(true));
                 b.set_sonando(false);
                 correr(50);
                 assert!(inicio != corrido && corrido != trozo("nombre-2", 400, 150));
+                // El mouse sigue sobre la app aunque cambien los titulos: si no, la vista previa se corta.
+                let avisos = Rc::new(RefCell::new(Vec::new()));
+                let a = avisos.clone();
+                b.on_sobre(move |i, si| a.borrow_mut().push((i, si)));
+                let mouse = |x: f32| {
+                    b.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position: slint::LogicalPosition::new(x, 16.0) });
+                    correr(10);
+                };
+                let x = (300..1300).step_by(10).map(|x| x as f32).find(|x| {
+                    mouse(*x);
+                    !avisos.borrow().is_empty()
+                });
+                let x = x.unwrap() + 15.0;
+                mouse(x);
+                let cambiar = |t: &str| {
+                    let mut filas: Vec<_> = b.get_apps().iter().collect();
+                    filas[0].titulo = t.into();
+                    b.set_apps(actualizar(b.get_apps(), filas));
+                    correr(10);
+                };
+                cambiar("otro título");
+                mouse(x + 2.0);
+                assert_eq!(*avisos.borrow(), [(0, true)]);
+                mouse(5.0);
+                assert_eq!(*avisos.borrow(), [(0, true), (0, false)]);
+                // Rueda y clic sobre la tapa.
+                let hechos = Rc::new(RefCell::new(Vec::new()));
+                let (h1, h2) = (hechos.clone(), hechos.clone());
+                b.on_pausa(move || h1.borrow_mut().push("pausa".to_string()));
+                b.on_volumen_musica(move |d| h2.borrow_mut().push(format!("volumen {d}")));
+                let position = slint::LogicalPosition::new(375.0, 16.0);
+                let button = slint::platform::PointerEventButton::Left;
+                mouse(375.0);
+                b.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+                b.window().dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+                b.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+                assert_eq!(*hechos.borrow(), ["volumen 1", "pausa"]);
+                // Despues de la rueda y el clic, volver a una app sigue avisando.
+                mouse(x);
+                assert_eq!(avisos.borrow().last(), Some(&(0, true)));
+                b.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
+                correr(10);
+                assert_eq!(avisos.borrow().last(), Some(&(0, false)));
             }
             for (vista, lista) in [
                 ("ancladas", if demo { DE_WINDOWS.iter().filter_map(|w| programas.iter().find(|p| p.id.starts_with(w))).collect() } else { inicial.iter().filter_map(|a| programas.iter().find(|p| p.id == *a)).chain(programas.iter().take(4)).collect::<Vec<_>>() }),
@@ -2389,12 +2654,20 @@ mod tests {
                 }
                 let filas: Vec<_> = lista.iter().map(|p| AppMenu { icono: pintar(&p.icono), nombre: p.nombre.as_str().into(), abierta: p.nombre == "Zen" || demo && p.id.contains("Explorer") }).collect();
                 m.set_apps(modelo(filas));
-                m.set_fijas(if demo { 7 } else { 11 });
-                foto(m.window(), &format!("menu-{vista}-{n}"), 640, m.get_alto() as u32);
+                foto(m.window(), &format!("menu-{vista}-{n}"), 480, m.get_alto() as u32);
                 if vista == "ancladas" {
+                    // El clic derecho del lado derecho de un icono no tiene que arrastrarlo.
+                    let position = slint::LogicalPosition::new(20.0 + 110.0 + 95.0, 150.0);
+                    let button = slint::platform::PointerEventButton::Right;
+                    m.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+                    m.window().dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+                    m.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position: slint::LogicalPosition::new(226.0, 151.0) });
+                    m.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+                    assert_eq!((m.get_menu_de(), m.get_llevada()), (1, -1));
+                    m.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
                     m.set_admin(true);
                     m.set_menu_de(2);
-                    foto(m.window(), &format!("menu-clic-{n}"), 640, m.get_alto() as u32);
+                    foto(m.window(), &format!("menu-clic-{n}"), 480, m.get_alto() as u32);
                 }
             }
             let s = Selector::new().unwrap();
@@ -2425,9 +2698,12 @@ mod tests {
             t.global::<Tema>().set_oscuro(oscuro);
             t.set_iconos(modelo(apps.iter().chain(&apps).take(7).map(|x| AppMenu { icono: pintar(&x.icono), nombre: x.titulo.as_str().into(), abierta: false }).collect()));
             foto(t.window(), &format!("bandeja-{n}"), 244, t.get_alto() as u32);
+            t.set_eligiendo(true);
+            t.set_iconos(modelo(apps.iter().take(7).enumerate().map(|(i, x)| AppMenu { icono: pintar(&x.icono), nombre: x.titulo.as_str().into(), abierta: i < 2 }).collect()));
+            foto(t.window(), &format!("bandeja-elegir-{n}"), 244, t.get_alto() as u32);
             let c = Contexto::new().unwrap();
             c.global::<Tema>().set_oscuro(oscuro);
-            c.set_acciones(modelo(["Abrir otra ventana", "Quitar de la barra", "Cerrar todas las ventanas"].map(Into::into).to_vec()));
+            c.set_acciones(modelo(["Abrir otra ventana", "Quitar de la barra", "Finalizar tarea", "Cerrar todas las ventanas"].map(Into::into).to_vec()));
             foto(c.window(), &format!("contexto-{n}"), 220, c.get_alto() as u32);
             let c = Calendario::new().unwrap();
             c.global::<Tema>().set_oscuro(oscuro);
@@ -2436,7 +2712,7 @@ mod tests {
             foto(c.window(), &format!("calendario-{n}"), 320, c.get_alto() as u32);
             let o = Opciones::new().unwrap();
             o.global::<Tema>().set_oscuro(oscuro);
-            (o.set_centro(true), o.set_gpu(true));
+            (o.set_musica(true), o.set_girar(true), o.set_centro(true), o.set_gpu(true), o.set_tamano(2), o.set_reloj(24), o.set_segundos(true));
             o.set_version(env!("CARGO_PKG_VERSION").into());
             o.set_imagen_inicio(pintar(&apps[0].icono));
             if !demo {
@@ -2455,30 +2731,61 @@ mod tests {
             foto(o.window(), &format!("iconos-{n}"), 360, o.get_alto() as u32);
             assert_eq!(o.get_fabrica() as usize, dibujos::TODOS.len());
             let propia = |forma| {
-                let (t, n) = imagen::a_tira(&cuadros_inicio(png.get_ref(), Recorte { forma, ..r }).unwrap());
+                let (t, n) = imagen::a_tira(&cuadros_inicio(png.get_ref(), Recorte { forma, ..r }, 1.0).unwrap());
                 dibujo("Un nombre de archivo larguísimo que no entra en el lugar", t, n)
             };
             o.set_propias(modelo((0..20).map(|i| propia(i % 3)).collect()));
             (o.set_dibujo(15), o.set_borradas(2));
             o.set_foto(pintar(&imagen::primera(png.get_ref(), 144)));
-            o.set_imagen_inicio(pintar(&Some(cuadros_inicio(png.get_ref(), r).unwrap().remove(0).0)));
+            o.set_imagen_inicio(pintar(&Some(cuadros_inicio(png.get_ref(), r, 1.0).unwrap().remove(0).0)));
             (o.set_forma(r.forma), o.set_centro_x(r.x), o.set_centro_y(r.y), o.set_zoom(r.zoom), o.set_aviso("".into()));
             foto(o.window(), &format!("recorte-{n}"), 360, o.get_alto() as u32);
             let x = Musica::new().unwrap();
             x.global::<Tema>().set_oscuro(oscuro);
             foto(x.window(), &format!("musica-vacia-{n}"), 340, x.get_alto() as u32);
             (x.set_titulo("Una canción con un nombre bastante largo que no entra".into()), x.set_artista("Artista, Otro Artista".into()));
-            (x.set_sonando(true), x.set_avance(0.4), x.set_va("1:15".into()), x.set_dura("3:07".into()));
+            (x.set_sonando(true), x.set_avance(0.4), x.set_segundos(187.0), x.set_dura("3:07".into()));
+            foto(x.window(), &format!("musica-fija-{n}"), 340, x.get_alto() as u32);
+            x.set_movible(true);
             if demo {
                 x.set_titulo("Nombre de la canción".into());
                 x.set_artista("Artista".into());
             }
             x.set_tapa(pintar(&sistema::tapa().ok().filter(|_| !demo).and_then(|d| imagen::primera(&d, 96))));
             foto(x.window(), &format!("musica-{n}"), 340, x.get_alto() as u32);
+            // Se elige el minuto arrastrando y se pide una sola vez, al soltar.
+            let pedidos = Rc::new(RefCell::new(Vec::new()));
+            let p = pedidos.clone();
+            x.on_ir(move |s| p.borrow_mut().push(s.round() as i32));
+            let lugar = |x: f32| slint::LogicalPosition::new(x, 132.0);
+            let button = slint::platform::PointerEventButton::Left;
+            let arrastrar = || {
+                x.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position: lugar(60.0) });
+                x.window().dispatch_event(slint::platform::WindowEvent::PointerPressed { position: lugar(60.0), button });
+                x.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position: lugar(170.0) });
+                assert_eq!(pedidos.borrow().len() % 2, 0);
+                foto(x.window(), &format!("musica-elige-{n}"), 340, x.get_alto() as u32);
+                x.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position: lugar(170.0), button });
+            };
+            arrastrar();
+            assert_eq!(*pedidos.borrow(), [94]);
+            let tecla = slint::platform::Key::RightArrow;
+            x.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: tecla.into() });
+            assert_eq!(*pedidos.borrow(), [94, 99]);
+            // Hasta el final no: saltaria de cancion.
+            x.window().dispatch_event(slint::platform::WindowEvent::PointerPressed { position: lugar(319.0), button });
+            x.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position: lugar(319.0), button });
+            assert_eq!(*pedidos.borrow(), [94, 99, 186]);
+            x.set_movible(false);
+            pedidos.borrow_mut().clear();
+            arrastrar();
+            assert!(pedidos.borrow().is_empty());
             let i = Indicador::new().unwrap();
             i.global::<Tema>().set_oscuro(oscuro);
             i.set_volumen(62);
             foto(i.window(), &format!("indicador-{n}"), 240, 52);
+            i.set_musica(35);
+            foto(i.window(), &format!("indicador-musica-{n}"), 240, 52);
         }
     }
 }

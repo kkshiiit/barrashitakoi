@@ -1,6 +1,6 @@
 //! Llamadas a Windows. Lo unico que escriben es el inicio con Windows y el tema, y solo cuando se pide.
 use slint::{Rgba8Pixel, SharedPixelBuffer};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::{collections::HashSet, ffi::c_void, mem::size_of, path::Path};
 use windows::Networking::Connectivity::NetworkInformation;
@@ -19,6 +19,7 @@ use windows::Win32::Storage::EnhancedStorage::{
 use windows::Win32::System::{Com::*, Diagnostics::ToolHelp::*, Performance::*, Power::*, Registry::*, SystemInformation::*, Threading::*};
 use windows::Storage::Streams::DataReader;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{PropertiesSystem::*, *};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,19 +41,34 @@ fn h(v: isize) -> HWND {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Monitor {
     pub total: RECT,
-    /// Franja que ocupa la barra: el espacio que Windows ya reserva para la suya.
+    /// Franja que ocupa la barra: el espacio que Windows reserva para la suya, o el alto elegido.
     pub barra: RECT,
 }
 
-pub fn monitores() -> Vec<Monitor> {
+/// `alto` sin escalar. Con 0 se usa el espacio que Windows ya reserva; nunca es menos que eso.
+pub fn monitores(alto: i32) -> Vec<Monitor> {
+    let mut v = todos();
+    if alto > 0 {
+        let suyas = reservado_por_windows();
+        for (m, id, _) in &mut v {
+            let (mut x, mut y) = (96, 96);
+            unsafe { _ = GetDpiForMonitor(HMONITOR(*id as _), MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+            m.barra.top = m.total.bottom - (alto * y as i32 / 96).max(reservado_en(&suyas, m.total));
+        }
+    }
+    v.into_iter().map(|(m, _, _)| m).collect()
+}
+
+/// Cada monitor, su identificador y el espacio que hoy les queda a las ventanas.
+fn todos() -> Vec<(Monitor, isize, RECT)> {
     unsafe extern "system" fn cada(m: HMONITOR, _: HDC, _: *mut RECT, salida: LPARAM) -> BOOL {
-        let salida = unsafe { &mut *(salida.0 as *mut Vec<Monitor>) };
+        let salida = unsafe { &mut *(salida.0 as *mut Vec<(Monitor, isize, RECT)>) };
         let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if unsafe { GetMonitorInfoW(m, &mut i) }.as_bool() {
             let reservado = i.rcMonitor.bottom - i.rcWork.bottom;
             let alto = if reservado > 0 { reservado } else { 40 };
             let barra = RECT { top: i.rcMonitor.bottom - alto, ..i.rcMonitor };
-            salida.push(Monitor { total: i.rcMonitor, barra });
+            salida.push((Monitor { total: i.rcMonitor, barra }, m.0 as isize, i.rcWork));
         }
         true.into()
     }
@@ -61,17 +77,129 @@ pub fn monitores() -> Vec<Monitor> {
     v
 }
 
-pub fn mostrar_original(visible: bool) {
+/// Donde esta cada barra de Windows, aunque este oculta.
+fn reservado_por_windows() -> Vec<RECT> {
+    let lugar = |v: HWND| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(v, &mut r) }.ok().map(|_| r)
+    };
+    originales().into_iter().filter_map(lugar).collect()
+}
+
+fn reservado_en(barras: &[RECT], m: RECT) -> i32 {
+    let suya = barras.iter().find(|r| r.left >= m.left && r.right <= m.right && r.top >= m.top && r.bottom >= m.bottom);
+    // La que se oculta sola deja asomar un par de pixeles y no reserva lugar.
+    suya.map(|r| m.bottom - r.top).filter(|a| *a >= 8).unwrap_or(0)
+}
+
+/// Alto de la barra de Windows sin escalar: menos que eso no se puede elegir.
+pub fn alto_de_windows() -> i32 {
+    let suyas = reservado_por_windows();
+    let mayor = todos().iter().map(|(m, _, _)| reservado_en(&suyas, m.total)).max().unwrap_or(0);
+    (mayor as f32 / escala()).round() as i32
+}
+
+pub fn falta_reservar(barras: &[Monitor]) -> bool {
+    todos().iter().any(|(m, _, area)| barras.iter().any(|b| b.total == m.total && b.barra.top != area.bottom))
+}
+
+/// Lo que hay que sumarle en cada monitor a lo que reserva Windows. Vacio es nada.
+static PEDIDO: Mutex<Vec<Monitor>> = Mutex::new(Vec::new());
+static HILO_RESERVAS: AtomicU32 = AtomicU32::new(0);
+
+/// Pide a Windows que las ventanas maximizadas terminen donde empieza la barra.
+pub fn reservar(barras: &[Monitor]) {
+    *PEDIDO.lock().unwrap() = barras.to_vec();
+    match HILO_RESERVAS.load(Relaxed) {
+        0 => {
+            let (avisar, listo) = std::sync::mpsc::channel();
+            std::thread::spawn(move || atender_reservas(avisar));
+            _ = listo.recv();
+        }
+        hilo => unsafe { _ = PostThreadMessageW(hilo, WM_APP, WPARAM(0), LPARAM(0)) },
+    }
+}
+
+/// Un hilo con ventanas invisibles: Windows exige una por cada espacio reservado, y que atienda sus mensajes.
+fn atender_reservas(listo: std::sync::mpsc::Sender<()>) {
+    let mut puestas: Vec<HWND> = Vec::new();
+    let datos = |v: HWND| APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: v, uCallbackMessage: WM_APP + 1, uEdge: ABE_BOTTOM, ..Default::default() };
+    let mut aplicar = || unsafe {
+        for v in puestas.drain(..) {
+            SHAppBarMessage(ABM_REMOVE, &mut datos(v));
+            _ = DestroyWindow(v);
+        }
+        let suyas = reservado_por_windows();
+        let pedido = PEDIDO.lock().unwrap().clone();
+        for m in pedido {
+            let extra = m.barra.bottom - m.barra.top - reservado_en(&suyas, m.total);
+            if extra <= 0 {
+                continue;
+            }
+            let Ok(v) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) else { continue };
+            let mut d = APPBARDATA { rc: m.barra, ..datos(v) };
+            SHAppBarMessage(ABM_NEW, &mut d);
+            // Windows la corre para arriba de la suya: queda pegada, con lo que falta de alto.
+            SHAppBarMessage(ABM_QUERYPOS, &mut d);
+            d.rc.top = d.rc.bottom - extra;
+            SHAppBarMessage(ABM_SETPOS, &mut d);
+            puestas.push(v);
+        }
+    };
+    unsafe {
+        let mut m = MSG::default();
+        // Crea la cola de mensajes antes de avisar que se le puede escribir.
+        _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        HILO_RESERVAS.store(GetCurrentThreadId(), Relaxed);
+        crate::bandeja::sin_intermediario(&mut aplicar);
+        _ = listo.send(());
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.message == WM_APP && m.hwnd.is_invalid() {
+                crate::bandeja::sin_intermediario(&mut aplicar);
+                if PEDIDO.lock().unwrap().is_empty() {
+                    break;
+                }
+            }
+            DispatchMessageW(&m);
+        }
+        HILO_RESERVAS.store(0, Relaxed);
+    }
+}
+
+/// Al cerrar: devuelve el espacio y espera un momento a que Windows lo tome.
+pub fn soltar_reservas() {
+    if HILO_RESERVAS.load(Relaxed) != 0 {
+        reservar(&[]);
+        for _ in 0..40 {
+            if HILO_RESERVAS.load(Relaxed) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// Las barras de Windows, sin la de bandeja.rs, que tiene la misma clase y nunca se muestra.
+fn originales() -> Vec<HWND> {
+    let mut r = Vec::new();
     for clase in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
         let mut anterior = None;
         while let Ok(v) = unsafe { FindWindowExW(None, anterior, clase, PCWSTR::null()) } {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(v, Some(&mut pid)) };
-            // La de bandeja.rs tiene la misma clase y nunca se muestra.
-            if pid != unsafe { GetCurrentProcessId() } && unsafe { IsWindowVisible(v) }.as_bool() != visible {
-                unsafe { _ = ShowWindowAsync(v, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+            if pid != unsafe { GetCurrentProcessId() } {
+                r.push(v);
             }
             anterior = Some(v);
+        }
+    }
+    r
+}
+
+pub fn mostrar_original(visible: bool) {
+    for v in originales() {
+        if unsafe { IsWindowVisible(v) }.as_bool() != visible {
+            unsafe { _ = ShowWindowAsync(v, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
         }
     }
 }
@@ -287,6 +415,61 @@ pub fn abrir(ruta: &str) {
     unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(ruta), None, None, SW_SHOWNORMAL) };
 }
 
+/// El JSON con otra pagina inicial (None la quita) y la que tenia.
+fn con_pagina(json: &str, pagina: Option<&str>) -> Option<(String, Option<String>)> {
+    const CLAVE: &str = "\"DefaultStartPage\":";
+    let mut j = json.trim().strip_prefix('{')?.strip_suffix('}')?.to_string();
+    let mut antes = None;
+    if let Some(i) = j.find(CLAVE) {
+        let valor = &j[i + CLAVE.len()..];
+        let fin = valor.find(',').unwrap_or(valor.len());
+        antes = Some(valor[..fin].trim().to_string());
+        j.replace_range(i..(i + CLAVE.len() + fin + 1).min(j.len()), "");
+    }
+    let resto = j.trim().trim_end_matches(',');
+    let nueva = pagina.map(|p| format!("{CLAVE}{p}"));
+    let partes: Vec<_> = nueva.as_deref().into_iter().chain((!resto.is_empty()).then_some(resto)).collect();
+    Some((format!("{{{}}}", partes.join(",")), antes))
+}
+
+/// El Administrador de tareas no acepta la pagina al abrirlo: se le cambia la inicial y se repone cuando se cierra.
+/// shortcut: si ya esta abierto en otra pagina queda en esa; corre como administrador y no se lo puede manejar.
+pub fn abrir_rendimiento() {
+    static CUIDANDO: AtomicBool = AtomicBool::new(false);
+    let abierto = || unsafe { FindWindowW(w!("TaskManagerWindow"), None) }.is_ok();
+    if abierto() || CUIDANDO.swap(true, Relaxed) {
+        return abrir("taskmgr.exe");
+    }
+    std::thread::spawn(move || {
+        let espera = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let ruta = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"Microsoft\Windows\TaskManager\settings.json");
+        let cambiar = |pagina: Option<&str>| {
+            let (nuevo, antes) = con_pagina(&std::fs::read_to_string(&ruta).ok()?, pagina)?;
+            // Primero al costado: un corte a mitad de camino no rompe el original.
+            let al_lado = ruta.with_extension("shitakoi");
+            std::fs::write(&al_lado, nuevo).and_then(|_| std::fs::rename(&al_lado, &ruta)).ok()?;
+            Some(antes)
+        };
+        let antes = cambiar(Some("1"));
+        abrir("taskmgr.exe");
+        if let Some(antes) = antes.filter(|a| a.as_deref() != Some("1")) {
+            for _ in 0..50 {
+                if abierto() {
+                    break;
+                }
+                espera(200);
+            }
+            while abierto() {
+                espera(1000);
+            }
+            // Al cerrarse guarda sus opciones: hay que esperarlo para no perder la reposicion.
+            espera(1500);
+            cambiar(antes.as_deref());
+        }
+        CUIDANDO.store(false, Relaxed);
+    });
+}
+
 /// Windows pide la confirmacion y espera la respuesta: usar en un hilo propio.
 pub fn abrir_como_admin(ruta: &str) {
     unsafe { ShellExecuteW(None, w!("runas"), &HSTRING::from(ruta), None, None, SW_SHOWNORMAL) };
@@ -317,47 +500,6 @@ pub struct Anclada {
     pub ruta: String,
     pub aumid: String,
     pub exe: String,
-}
-
-/// Cuantas veces se abrio cada programa segun Windows: identificador y cantidad.
-pub fn uso_de_windows() -> Vec<(String, u32)> {
-    let mut v = Vec::new();
-    unsafe {
-        let mut k = HKEY::default();
-        let clave = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\Count");
-        if RegOpenKeyExW(HKEY_CURRENT_USER, clave, None, KEY_READ, &mut k).is_err() {
-            return v;
-        }
-        for i in 0.. {
-            let (mut nombre, mut datos) = ([0u16; 1024], [0u8; 256]);
-            let (mut n, mut d) = (nombre.len() as u32, datos.len() as u32);
-            let r = RegEnumValueW(k, i, Some(PWSTR(nombre.as_mut_ptr())), &mut n, None, None, Some(datos.as_mut_ptr()), Some(&mut d));
-            if r == ERROR_MORE_DATA {
-                continue;
-            }
-            if r.is_err() {
-                break;
-            }
-            let veces = u32::from_le_bytes(datos[4..8].try_into().unwrap());
-            if d >= 8 && veces > 0 {
-                v.push((rot13(&String::from_utf16_lossy(&nombre[..n as usize])), veces));
-            }
-        }
-        _ = RegCloseKey(k);
-    }
-    v
-}
-
-/// Windows guarda esos nombres con las letras corridas 13 lugares.
-fn rot13(t: &str) -> String {
-    let girar = |c: char, a: u8| ((c as u8 - a + 13) % 26 + a) as char;
-    t.chars()
-        .map(|c| match c {
-            'a'..='z' => girar(c, b'a'),
-            'A'..='Z' => girar(c, b'A'),
-            _ => c,
-        })
-        .collect()
 }
 
 /// Donde aparece cada acceso en la lista de Windows: el orden de su barra.
@@ -587,12 +729,29 @@ pub fn ram() -> i32 {
     m.dwMemoryLoad as i32
 }
 
-pub fn hora_y_fecha() -> (String, String) {
-    let (mut a, mut b) = ([0u16; 64], [0u16; 64]);
+/// `reloj`: 12 o 24 horas, 0 como en Windows. `dia` agrega el de la semana.
+pub fn hora_y_fecha(reloj: i32, segundos: bool, dia: bool) -> (String, String) {
+    let texto = |b: &[u16], n: i32| String::from_utf16_lossy(&b[..(n as usize).saturating_sub(1)]);
+    let forma = match (reloj, segundos) {
+        (12, true) => w!("h:mm:ss tt"),
+        (12, false) => w!("h:mm tt"),
+        (24, true) => w!("HH:mm:ss"),
+        (24, false) => w!("HH:mm"),
+        _ => PCWSTR::null(),
+    };
+    // Con una forma propia Windows no acepta banderas.
+    let banderas = if forma.is_null() && !segundos { TIME_NOSECONDS } else { Default::default() };
+    let mut b = [0u16; 64];
     unsafe {
-        let n = GetTimeFormatEx(PCWSTR::null(), Default::default(), None, None, Some(&mut a)) as usize;
-        let m = GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, None, None, Some(&mut b), PCWSTR::null()) as usize;
-        (String::from_utf16_lossy(&a[..n.saturating_sub(1)]), String::from_utf16_lossy(&b[..m.saturating_sub(1)]))
+        let n = GetTimeFormatEx(PCWSTR::null(), banderas, None, forma, Some(&mut b));
+        let hora = texto(&b, n);
+        let n = GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, None, None, Some(&mut b), PCWSTR::null());
+        let mut fecha = texto(&b, n);
+        if dia {
+            let n = GetDateFormatEx(PCWSTR::null(), Default::default(), None, w!("ddd"), Some(&mut b), PCWSTR::null());
+            fecha = format!("{} {fecha}", texto(&b, n));
+        }
+        (hora, fecha)
     }
 }
 
@@ -711,6 +870,8 @@ pub struct Cancion {
     /// En segundos. Duracion 0 cuando el reproductor no la informa.
     pub va: f64,
     pub dura: f64,
+    /// Si el reproductor deja cambiar el minuto.
+    pub movible: bool,
     /// Identificador o archivo de la app que suena.
     pub origen: String,
 }
@@ -718,7 +879,9 @@ pub struct Cancion {
 pub fn musica() -> Result<Cancion> {
     let s = sesion()?;
     let p = s.TryGetMediaPropertiesAsync()?.join()?;
-    let sonando = s.GetPlaybackInfo()?.PlaybackStatus()? == Estado::Playing;
+    let estado = s.GetPlaybackInfo()?;
+    let sonando = estado.PlaybackStatus()? == Estado::Playing;
+    let movible = estado.Controls().and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
     let tiempo = || -> Result<(f64, f64)> {
         let t = s.GetTimelineProperties()?;
         let seg = |x: i64| x as f64 / 1e7;
@@ -730,7 +893,7 @@ pub fn musica() -> Result<Cancion> {
         Ok((seg(t.Position()?.Duration - desde + extra), seg(dura - desde)))
     };
     let (va, dura) = tiempo().unwrap_or_default();
-    Ok(Cancion { titulo: p.Title()?.to_string(), artista: p.Artist()?.to_string(), sonando, va: va.clamp(0.0, dura.max(0.0)), dura, origen: s.SourceAppUserModelId()?.to_string() })
+    Ok(Cancion { titulo: p.Title()?.to_string(), artista: p.Artist()?.to_string(), sonando, va: va.clamp(0.0, dura.max(0.0)), dura, movible, origen: s.SourceAppUserModelId()?.to_string() })
 }
 
 /// El archivo de imagen de la tapa.
@@ -753,6 +916,13 @@ pub fn musica_pausa() -> Result<bool> {
 
 pub fn musica_siguiente() -> Result<bool> {
     sesion()?.TrySkipNextAsync()?.join()
+}
+
+/// Va a ese segundo de la cancion.
+pub fn musica_ir(segundos: f64) -> Result<bool> {
+    let s = sesion()?;
+    let desde = s.GetTimelineProperties()?.StartTime()?.Duration;
+    s.TryChangePlaybackPositionAsync(desde + (segundos * 1e7) as i64)?.join()
 }
 
 /// Icono (Segoe Fluent Icons) y nombre de la conexion.
@@ -966,7 +1136,7 @@ unsafe extern "system" fn al_frente(_: HWINEVENTHOOK, _: u32, v: HWND, _: i32, _
     }
     // Con la barra de Windows a la vista, su Inicio es el que se pidio.
     let original = unsafe { FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|b| IsWindowVisible(b).as_bool()) };
-    if original || JUEGO.load(Relaxed) || (!es_de_mirar(PREVIA.load(Relaxed)) && monitores().iter().any(|m| cubre(h(PREVIA.load(Relaxed)), m.total))) {
+    if original || JUEGO.load(Relaxed) || (!es_de_mirar(PREVIA.load(Relaxed)) && monitores(0).iter().any(|m| cubre(h(PREVIA.load(Relaxed)), m.total))) {
         return;
     }
     // En otro hilo: este atiende el gancho del teclado y no puede esperar.
@@ -1010,8 +1180,9 @@ pub fn ruta_de(archivo: &str) -> Option<String> {
 }
 
 /// Los juegos con Vanguard. El icono de Vanguard solo no cuenta: esta siempre abierto.
+const JUEGOS: [&str; 5] = ["valorant.exe", "valorant-win64-shipping.exe", "riotclientservices.exe", "leagueclient.exe", "league of legends.exe"];
+
 fn juego_de_riot() -> bool {
-    const JUEGOS: [&str; 5] = ["valorant.exe", "valorant-win64-shipping.exe", "riotclientservices.exe", "leagueclient.exe", "league of legends.exe"];
     // Si no se puede comprobar, se asume que si.
     procesos().map_or(true, |v| v.iter().any(|(n, _)| JUEGOS.contains(&n.as_str())))
 }
@@ -1026,7 +1197,7 @@ fn es_de_mirar(v: isize) -> bool {
 }
 
 fn ajustar_gancho() {
-    let juego = !es_de_mirar(en_primer_plano()) && monitores().iter().any(|m| pantalla_completa(m.total));
+    let juego = !es_de_mirar(en_primer_plano()) && monitores(0).iter().any(|m| pantalla_completa(m.total));
     JUEGO.store(juego, Relaxed);
     let pausa = juego || juego_de_riot();
     let actual = GANCHO.load(Relaxed);
@@ -1129,6 +1300,66 @@ pub fn titulo(v: isize) -> String {
     let mut b = [0u16; 512];
     let n = unsafe { GetWindowTextW(h(v), &mut b) } as usize;
     String::from_utf16_lossy(&b[..n])
+}
+
+/// Los procesos de una app: los de sus ventanas y, si no tiene o son de otro archivo, los que esten abiertos con el suyo.
+fn procesos_de(ventanas: &[isize], exe: &str, mismo: fn(&str, &str) -> bool) -> Vec<u32> {
+    unsafe extern "system" fn cada(v: HWND, pid: LPARAM) -> BOOL {
+        let pid = unsafe { &mut *(pid.0 as *mut u32) };
+        let marco = *pid;
+        unsafe { GetWindowThreadProcessId(v, Some(pid)) };
+        (*pid == marco).into()
+    }
+    let archivo = |ruta: &str| ruta.to_lowercase().rsplit('\\').next().unwrap_or_default().to_string();
+    let mut v = Vec::new();
+    let mut suyo = false;
+    for w in ventanas {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h(*w), Some(&mut pid)) };
+        let mut de = exe_de(pid);
+        suyo |= mismo(exe, &de);
+        if archivo(&de) == "applicationframehost.exe" {
+            // El marco es uno solo para todas las apps de la Tienda: la app es la de adentro.
+            unsafe { _ = EnumChildWindows(Some(h(*w)), Some(cada), LPARAM(&mut pid as *mut _ as isize)) };
+            de = exe_de(pid);
+        }
+        // Sin el Explorador no hay escritorio, y a los juegos con Vanguard no se los toca.
+        let a = archivo(&de);
+        if a.is_empty() || ["explorer.exe", "applicationframehost.exe"].contains(&&*a) || JUEGOS.contains(&&*a) {
+            return Vec::new();
+        }
+        v.push(pid);
+    }
+    // Con estos archivos corren cosas que no tienen que ver entre si.
+    const COMPARTIDOS: [&str; 5] = ["java.exe", "javaw.exe", "python.exe", "pythonw.exe", "node.exe"];
+    let a = archivo(exe);
+    let windows = std::env::var("SystemRoot").unwrap_or_default().to_lowercase();
+    if !suyo && !a.is_empty() && !COMPARTIDOS.contains(&&*a) && !JUEGOS.contains(&&*a) && !exe.to_lowercase().starts_with(&windows) {
+        v.extend(procesos().unwrap_or_default().into_iter().filter(|(n, p)| *n == a && mismo(exe, &exe_de(*p))).map(|(_, p)| p));
+    }
+    v.retain(|p| *p != 0 && *p != std::process::id());
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn abrir_para_finalizar(pid: u32) -> Option<HANDLE> {
+    unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.ok()
+}
+
+/// Falso si no esta abierta o corre como administrador, que Windows no deja.
+pub fn se_puede_finalizar(ventanas: &[isize], exe: &str, mismo: fn(&str, &str) -> bool) -> bool {
+    procesos_de(ventanas, exe, mismo).into_iter().filter_map(abrir_para_finalizar).map(|p| unsafe { _ = CloseHandle(p) }).count() > 0
+}
+
+/// Como "Finalizar tarea" de Windows: la app no llega a guardar nada.
+pub fn finalizar(ventanas: &[isize], exe: &str, mismo: fn(&str, &str) -> bool) {
+    for p in procesos_de(ventanas, exe, mismo).into_iter().filter_map(abrir_para_finalizar) {
+        unsafe {
+            _ = TerminateProcess(p, 1);
+            _ = CloseHandle(p);
+        }
+    }
 }
 
 pub fn cerrar_ventana(v: isize) {
@@ -1348,10 +1579,6 @@ pub fn hoy() -> (i32, i32, i32) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn nombres_corridos_se_leen() {
-        assert_eq!(rot13("Zvpebfbsg.Jvaqbjf.Rkcybere"), "Microsoft.Windows.Explorer");
-    }
 
     #[test]
     fn miniatura_conserva_proporcion() {
@@ -1390,5 +1617,63 @@ mod tests {
         let mut sin_alfa = [1, 2, 3, 0];
         super::corregir_pixeles(&mut sin_alfa);
         assert_eq!(sin_alfa, [3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn finaliza_solo_lo_suyo() {
+        let igual: fn(&str, &str) -> bool = |a, b| a.eq_ignore_ascii_case(b);
+        let dir = std::env::temp_dir().join(format!("shitakoi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let de_windows = format!(r"{}\System32\ping.exe", std::env::var("SystemRoot").unwrap());
+        let abrir = |exe: &str| std::process::Command::new(exe).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let [uno, otro] = ["shitakoi-uno.exe", "shitakoi-otro.exe"].map(|n| dir.join(n).to_str().unwrap().to_string());
+        std::fs::copy(&de_windows, &uno).unwrap();
+        std::fs::copy(&de_windows, &otro).unwrap();
+        assert!(!se_puede_finalizar(&[], &uno, igual));
+        let (mut a, mut b, mut c) = (abrir(&uno), abrir(&otro), abrir(&de_windows));
+        assert!(se_puede_finalizar(&[], &uno, igual));
+        assert!(!se_puede_finalizar(&[], &de_windows, igual) && !se_puede_finalizar(&[], "", igual));
+        finalizar(&[], &uno, igual);
+        a.wait().unwrap();
+        let siguen = b.try_wait().unwrap().is_none() && c.try_wait().unwrap().is_none();
+        (_, _) = (b.kill(), c.kill());
+        (_, _) = (b.wait(), c.wait());
+        _ = std::fs::remove_dir_all(&dir);
+        assert!(siguen);
+    }
+
+    #[test]
+    fn finaliza_por_su_ventana() {
+        let titulo = format!("Prueba Shitakoi {}", std::process::id());
+        // Una ventana que nunca se muestra.
+        let orden = format!("Add-Type -AssemblyName System.Windows.Forms; $f=New-Object Windows.Forms.Form; $f.Text='{titulo}'; $null=$f.Handle; [Windows.Forms.Application]::Run()");
+        let mut p = std::process::Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &orden]).spawn().unwrap();
+        let v = (0..150).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            unsafe { FindWindowW(None, &HSTRING::from(&*titulo)) }.ok()
+        });
+        let Some(v) = v else {
+            _ = p.kill();
+            panic!("no aparecio la ventana");
+        };
+        let igual: fn(&str, &str) -> bool = |a, b| a.eq_ignore_ascii_case(b);
+        assert!(se_puede_finalizar(&[v.0 as isize], "", igual));
+        finalizar(&[v.0 as isize], "", igual);
+        assert_eq!(p.wait().unwrap().code(), Some(1));
+        // El escritorio es del Explorador: nunca se ofrece.
+        if let Ok(e) = unsafe { FindWindowW(w!("Progman"), None) } {
+            assert!(!se_puede_finalizar(&[e.0 as isize], "", igual));
+        }
+    }
+
+    #[test]
+    fn pagina_del_administrador() {
+        let p = |j, v| con_pagina(j, v).unwrap();
+        assert_eq!(p(r#"{"A":{"B":1},"C":2}"#, Some("1")), (r#"{"DefaultStartPage":1,"A":{"B":1},"C":2}"#.into(), None));
+        assert_eq!(p(r#"{"DefaultStartPage":1,"A":{"B":1}}"#, None), (r#"{"A":{"B":1}}"#.into(), Some("1".into())));
+        assert_eq!(p(r#"{"A":1,"DefaultStartPage":5,"C":2}"#, Some("1")), (r#"{"DefaultStartPage":1,"A":1,"C":2}"#.into(), Some("5".into())));
+        assert_eq!(p(r#"{"A":1,"DefaultStartPage":1}"#, None).0, r#"{"A":1}"#);
+        assert_eq!(p("{}", Some("1")).0, r#"{"DefaultStartPage":1}"#);
+        assert!(con_pagina("roto", None).is_none());
     }
 }

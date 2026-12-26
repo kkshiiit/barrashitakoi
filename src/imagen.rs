@@ -74,6 +74,32 @@ fn redondo(mut i: Icono) -> Icono {
     i
 }
 
+/// La tapa como un disco que gira: tira de `n` cuadros redondos con un agujero al medio.
+pub fn disco(tapa: &Icono, lado: u32, n: u32) -> Icono {
+    let (w, h) = (tapa.width() as f32, tapa.height() as f32);
+    let (de, centro, escala) = (tapa.as_slice(), lado as f32 / 2.0, w.min(h) / lado as f32);
+    let mut r = Icono::new(lado * n, lado);
+    for (i, p) in r.make_mut_slice().iter_mut().enumerate() {
+        let (x, y) = (i as u32 % (lado * n), i as u32 / (lado * n));
+        let (s, c) = (std::f32::consts::TAU * (x / lado) as f32 / n as f32).sin_cos();
+        let mut suma = [0u32; 4];
+        // 16 muestras por pixel: achica y suaviza los bordes a la vez.
+        for k in 0..16 {
+            let (dx, dy) = ((x % lado) as f32 + (k % 4) as f32 / 4.0 + 0.125 - centro, y as f32 + (k / 4) as f32 / 4.0 + 0.125 - centro);
+            let radio = dx.hypot(dy);
+            if radio > centro || radio < lado as f32 * 0.09 {
+                continue;
+            }
+            let (u, v) = (w / 2.0 + (dx * c + dy * s) * escala, h / 2.0 + (dy * c - dx * s) * escala);
+            let q = de[v.clamp(0.0, h - 1.0) as usize * w as usize + u.clamp(0.0, w - 1.0) as usize];
+            [q.r, q.g, q.b, q.a].iter().zip(&mut suma).for_each(|(a, b)| *b += *a as u32);
+        }
+        let [r, g, b, a] = suma.map(|v| (v / 16) as u8);
+        *p = slint::Rgba8Pixel { r, g, b, a };
+    }
+    r
+}
+
 fn limites() -> Limits {
     let mut l = Limits::default();
     (l.max_image_width, l.max_image_height) = (Some(4096), Some(4096));
@@ -235,6 +261,19 @@ mod tests {
         let (t, n) = a_tira(&[c(1, 160), c(2, 80), c(3, 100)]);
         assert_eq!((n, t.as_slice().iter().map(|p| p.r).collect::<Vec<_>>()), (4, vec![1, 1, 1, 1, 2, 2, 3, 3]));
         assert_eq!((a_tira(&[c(9, 0)]).1, a_tira(&[c(1, 60_000)]).1), (1, 100));
+    }
+
+    #[test]
+    fn disco_gira() {
+        let mut t = Icono::new(40, 40);
+        t.make_mut_slice()[..800].fill(slint::Rgba8Pixel { r: 255, g: 0, b: 0, a: 255 });
+        let d = disco(&t, 20, 4);
+        let en = |cuadro: usize, x: usize, y: usize| d.as_slice()[y * 80 + cuadro * 20 + x];
+        assert_eq!((d.width(), d.height()), (80, 20));
+        // Lo de arriba pasa a la derecha, abajo y a la izquierda.
+        assert!(en(0, 10, 3).r > 200 && en(1, 16, 10).r > 200 && en(2, 10, 16).r > 200 && en(3, 3, 10).r > 200);
+        // Esquinas y agujero transparentes.
+        assert_eq!((en(0, 0, 0).a, en(0, 10, 10).a), (0, 0));
     }
 
     #[test]

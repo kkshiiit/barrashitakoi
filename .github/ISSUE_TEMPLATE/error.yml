@@ -11,7 +11,7 @@ body:
   - type: input
     attributes:
       label: Versión de la barra
-      placeholder: "Está en Opciones, debajo del título (ej.: 1.0.0)"
+      placeholder: "Está en Opciones, debajo del título (ej.: 1.1.0)"
   - type: input
     attributes:
       label: Windows y monitores

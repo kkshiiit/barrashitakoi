@@ -27,7 +27,7 @@ Livianos, hechos en Rust. La barra de Windows vuelve sola cuando cerrás esta.
 ---
 
 <p align="center"><img src="docs/media/barra-oscuro.png" alt="La barra: sello de Inicio, medidores, música, apps, bandeja y hora" width="100%"></p>
-<p align="center"><img src="docs/media/menu-oscuro.png" alt="Menú Inicio con buscador, ancladas y más usadas" width="68%"></p>
+<p align="center"><img src="docs/media/menu-oscuro.png" alt="Menú Inicio con buscador y apps ancladas" width="46%"></p>
 
 ## Contenido
 
@@ -57,9 +57,14 @@ Para actualizar, abrí el instalador nuevo. Cierra la barra, la reemplaza y cons
 ## Uso
 
 - **Tecla Windows** o clic en el sello: menú Inicio. Escribí para buscar.
-- **Clic derecho** en una app: más acciones, como anclarla o abrirla como administrador.
+- **Clic derecho** en una app: más acciones, como anclarla, abrirla como administrador o finalizar la tarea.
 - **Arrastrar**: ordena las apps de la barra, las ancladas y los ajustes rápidos.
 - **Alt + Tab**: cambia de ventana con miniaturas.
+- **Pasar el mouse por una app**: muestra sus ventanas. Clic para ir a una, X para cerrarla.
+- **Tapa del disco**: clic para pausar. Con la rueda cambiás el volumen de esa app.
+- **Nombre de la canción**: abre el panel de música. Arrastrá la línea para ir al minuto que quieras.
+- **CPU, RAM o GPU**: abren el Administrador de tareas en Rendimiento.
+- **Íconos ocultos** (la flecha): ahí elegís cuáles quedan siempre en la barra.
 - **Opciones**: abajo en el menú Inicio.
 - **Volver a la barra de Windows**: también en el menú Inicio. Cierra esta y muestra la original.
 
@@ -72,14 +77,14 @@ Para actualizar, abrí el instalador nuevo. Cierra la barra, la reemplaza y cons
   </tr>
   <tr>
     <td><b>Ajustes rápidos.</b> Elegís hasta 9 accesos de 14. Abajo están el volumen de cada app y la salida de audio.</td>
-    <td><b>Opciones.</b> Tema claro, oscuro o el de Windows. Prendés solo lo que querés ver: CPU, RAM, GPU, internet o música.</td>
+    <td><b>Opciones.</b> Tema claro, oscuro o el de Windows, tres tamaños de barra y formato del reloj. Prendés solo lo que querés ver: CPU, RAM, GPU, internet o música.</td>
   </tr>
   <tr>
     <td align="center"><img src="docs/media/musica-oscuro.png" alt="Panel de música" width="300"></td>
     <td align="center"><img src="docs/media/calendario-oscuro.png" alt="Calendario" width="300"></td>
   </tr>
   <tr>
-    <td><b>Música.</b> Muestra lo que suena, con tapa, avance y botones.</td>
+    <td><b>Música.</b> Muestra lo que suena, con tapa y botones. La línea se arrastra para elegir el minuto.</td>
     <td><b>Calendario.</b> Se abre desde la hora.</td>
   </tr>
 </table>
@@ -93,7 +98,7 @@ Hay 13 dibujos animados, y también podés usar tus imágenes y GIF, con recorte
 ### Tema claro
 
 <p align="center"><img src="docs/media/barra-claro.png" alt="La barra en tema claro" width="100%"></p>
-<p align="center"><img src="docs/media/menu-claro.png" alt="Menú Inicio en tema claro" width="68%"></p>
+<p align="center"><img src="docs/media/menu-claro.png" alt="Menú Inicio en tema claro" width="46%"></p>
 
 ## Juegos
 
