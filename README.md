@@ -150,11 +150,9 @@ GitHub Actions corre las pruebas en cada cambio. También instala, actualiza y d
 
 ## Apoyar
 
-Barra Shitakoi es **gratis, sin publicidad y con todo el código a la vista**. Si te sirve, podés invitar un cafecito:
+Barra Shitakoi es **gratis, sin publicidad y con todo el código a la vista**.
 
-<a href="https://cafecito.app/kkshiiit"><img src="https://img.shields.io/badge/Invitar_un_cafecito-%E2%98%95-ffc93c?style=for-the-badge" alt="Invitar un cafecito" height="40"></a>
-
-También ayuda dejar una ⭐ en el repo.
+Si te sirve, ayuda dejar una ⭐ en el repo.
 
 ## Autor
 
